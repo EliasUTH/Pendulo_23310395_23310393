@@ -1,17 +1,6 @@
 #include <Arduino.h>
 #include <math.h>
 
-// =======================================================
-// XS-451 12 V | Arduino UNO | L298N | encoder | IR | ACS712
-// 1) Primer IR = 0 grados
-// 2) Pausa de 2 segundos
-// 3) Siguiente IR = 360 grados; aprende pulsos/vuelta
-// 4) Aproximacion lenta a 90 grados
-// 5) Mantenimiento PID mas firme (siempre supervisando)
-// Teleplot: SOLO >Corriente_A:valor
-// Enviar 'S' por Serial para detener el sistema.
-// =======================================================
-
 const byte PIN_IN3 = 9;   // PWM en IN3, ENB con jumper
 const byte PIN_IN4 = 8;
 const byte ENC_A = 2;
