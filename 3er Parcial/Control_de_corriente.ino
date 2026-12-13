@@ -2,6 +2,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <EEPROM.h>
+
 
 const byte PIN_IN3 = 9;
 const byte PIN_IN4 = 8;
@@ -110,11 +112,28 @@ const long MIN_PULSOS_VUELTA = 180;
 const long MAX_PULSOS_VUELTA = 1200;
 const long MAX_PULSOS_BUSQUEDA = 1200;
 
-// Kt equivalente del eje de salida; 0 = SIN CALIBRAR.
-// Calibrar experimentalmente si se desea mostrar torque estimado [N*m].
-// Tambien puede introducirse por serial: K 0.12 (SOLO EJEMPLO).
-const float KT_EQUIVALENTE_INICIAL_NM_A = 0.0f;
-const float I0_INICIAL_A = 0.0f; // corriente sin carga; medir. Comando I0 0.10
+// DATOS DE CALIBRACION: sustituir ceros por MEDICIONES REALES del equipo.
+// El resultado equivale al torque en el EJE DE SALIDA por ampere util.
+// m [kg], r [m], corriente medida sosteniendo carga [A], I0 [A].
+// IMPORTANTE: usar el mismo montaje/sentido y no inventar mediciones.
+const float MASA_CAL_KG = 0.0f;          // PENDIENTE: registrar en README
+const float RADIO_CAL_M = 0.0f;         // PENDIENTE: registrar en README
+const float CORRIENTE_CARGA_CAL_A = 0.0f;// PENDIENTE: registrar en README
+const float I0_INICIAL_A = 0.0f;        // PENDIENTE: corriente sin carga
+const float GRAVEDAD_M_S2 = 9.80665f;
+const float KT_EQUIVALENTE_INICIAL_NM_A =
+  (MASA_CAL_KG > 0.0f && RADIO_CAL_M > 0.0f &&
+   CORRIENTE_CARGA_CAL_A > I0_INICIAL_A) ?
+   MASA_CAL_KG * GRAVEDAD_M_S2 * RADIO_CAL_M /
+   (CORRIENTE_CARGA_CAL_A - I0_INICIAL_A) : 0.0f;
+
+// Opcional: comando CAL masa_kg radio_m corriente_A calcula y guarda Kt.
+// EEPROM conserva valores de K e I0 programados por serial tras reiniciar.
+// Modo torque sin corte automatico por tiempo.
+// Permanecen los cortes por corriente, velocidad y angulo.
+const unsigned long DT_SUPERVISION_TORQUE_MS = 150UL;
+const float VELOCIDAD_MAX_TORQUE_PPS = 90.0f; // corte por aceleracion
+const float I_MAX_TORQUE_DIRECTO_A = 1.00f;  // NO VALIDADO, como el PI previo
 // Base para indicador relativo: 1 A = 100% en la grafica relativa.
 // No representa el torque nominal/maximo del motor ni un limite seguro.
 const float I_BASE_TORQUE_RELATIVO_A = 1.00f;
@@ -128,6 +147,7 @@ enum Estado {
   PAUSA_SEGUNDO_IR,
   ACERCAR_90,
   SOSTENER_90,
+  MODO_TORQUE,
   FALLO
 };
 Estado estado = BUSCAR_CERO;
@@ -174,6 +194,10 @@ float integralCorriente = 0.0f;
 float referenciaCorrienteA = 0.0f;
 float torqueEstimadoNm = NAN;
 float torqueReferenciaNm = NAN;
+float torqueObjetivoNm = 0.0f;
+unsigned long ultimaSupervisionTorque = 0;
+long encoderAnteriorTorque = 0;
+byte muestrasVelAltaTorque = 0;
 int sentidoSolicitado = 0;
 byte conteoSobreCorriente = 0;
 
@@ -186,6 +210,36 @@ unsigned long inicioAltaCorriente = 0;
 // Corte por sobrecarga sostenida. NO reemplaza un termostato del motor.
 const float I_ALTA_SOSTENIDA_A = 1.10f;
 const unsigned long TIEMPO_ALTA_CORRIENTE_MS = 4000UL;
+
+struct CalibracionGuardada {
+  uint32_t firma;
+  float kt;
+  float i0;
+};
+const uint32_t FIRMA_EEPROM = 0x451712AAUL;
+
+void cargarCalibracion() {
+  // Si ya escribieron medidas reales en el codigo, darles prioridad.
+  if (KT_EQUIVALENTE_INICIAL_NM_A > 0.0f) {
+    Serial.println(F("CALIBRACION DEFINIDA EN CODIGO"));
+    return;
+  }
+  CalibracionGuardada datos;
+  EEPROM.get(0, datos);
+  if (datos.firma == FIRMA_EEPROM &&
+      isfinite(datos.kt) && datos.kt > 0.0f && datos.kt <= 100.0f &&
+      isfinite(datos.i0) && datos.i0 >= 0.0f && datos.i0 <= 3.0f) {
+    ktEquivalenteNmA = datos.kt;
+    corrienteSinCargaA = datos.i0;
+    Serial.println(F("CALIBRACION EEPROM RECUPERADA"));
+  }
+}
+
+void guardarCalibracion() {
+  if (!(isfinite(ktEquivalenteNmA) && ktEquivalenteNmA > 0.0f)) return;
+  CalibracionGuardada datos = {FIRMA_EEPROM, ktEquivalenteNmA, corrienteSinCargaA};
+  EEPROM.put(0, datos); // put actualiza solo bytes diferentes
+}
 
 // ------------------------------------------------------------------------
 // MOTOR. PWM por ENB. Al detener: puente deshabilitado (coast).
@@ -323,19 +377,9 @@ void moverCalibracionLenta() {
 
   referenciaCorrienteA = referenciaCalA;
   sentidoSolicitado = 1;
-  if (ahora - ultimoReporteCal >= 1000UL) {
-    ultimoReporteCal = ahora;
-    Serial.print(F("CAL_PPS: "));
-    Serial.print(velocidadCalFiltrada, 1);
-    Serial.print(F("  I_OBJ_A: "));
-    Serial.print(referenciaCalA, 2);
-    Serial.print(F("  I_MED_A: "));
-    Serial.print(corrienteMotorAbsA, 2);
-    Serial.print(F("  PWM: "));
-    Serial.print(pwmActual);
-    Serial.print(F("  PWM_TECHO: "));
-    Serial.println(techoPwmCal);
-  }
+  // Se elimina el reporte periodico CAL_PPS del monitor.
+  // Los datos de telemetria solo se envian si se selecciona opcion 8.
+  // No requiere un segundo programa ni un puente serial en Python.
 }
 
 void contarEncoder() {
@@ -375,6 +419,7 @@ bool nuevaMarcaIR() {
 
 void fallar(const __FlashStringHelper *mensaje) {
   detenerTotal();
+  torqueObjetivoNm = 0.0f;
   estado = FALLO;
   Serial.print(F("ERROR: "));
   Serial.println(mensaje);
@@ -410,6 +455,7 @@ void diagnosticarCorte(float adcPromedio) {
     case PAUSA_SEGUNDO_IR: Serial.println(F("PAUSA SEGUNDO IR")); break;
     case ACERCAR_90: Serial.println(F("ACERCAR 90")); break;
     case SOSTENER_90: Serial.println(F("SOSTENER 90")); break;
+    case MODO_TORQUE: Serial.println(F("TORQUE DIRECTO")); break;
     case FALLO: Serial.println(F("FALLO")); break;
   }
   Serial.print(F("CORTE_I_RAW_A: "));
@@ -449,10 +495,14 @@ bool actualizarCorriente() {
   if (ktEquivalenteNmA > 0.0f) {
     float iUtil = corrienteMotorAbsA - corrienteSinCargaA;
     if (iUtil < 0.0f) iUtil = 0.0f;
-    torqueEstimadoNm = ktEquivalenteNmA * iUtil;
+    // Signo estimado segun la direccion accionada; el ACS712 bajo PWM
+    // NO mide directamente el torque mecanico ni el signo real de la carga.
+    const int signoMedidoAprox = (pwmActual > 0) ? ultimoSentido : 0;
+    torqueEstimadoNm = signoMedidoAprox * ktEquivalenteNmA * iUtil;
     float iRefUtil = referenciaCorrienteA - corrienteSinCargaA;
     if (iRefUtil < 0.0f) iRefUtil = 0.0f;
-    torqueReferenciaNm = ktEquivalenteNmA * iRefUtil;
+    torqueReferenciaNm = (estado == MODO_TORQUE) ? torqueObjetivoNm :
+                          sentidoSolicitado * ktEquivalenteNmA * iRefUtil;
   } else {
     torqueEstimadoNm = NAN;
     torqueReferenciaNm = NAN;
@@ -528,7 +578,12 @@ bool actualizarCorriente() {
   return true;
 }
 
+bool graficasTeleplot = false;  // MENU por defecto; cargado de EEPROM al iniciar
+const int EEPROM_GRAFICAS_ADDR = 32;
+const byte EEPROM_GRAFICAS_ON = 0xA5;
+
 void enviarTeleplot() {
+  if (!graficasTeleplot) return;  // No llenar el menu con telemetria
   if (millis() - ultimoTeleplot < DT_TELEPLOT_MS) return;
   ultimoTeleplot = millis();
   // Primera grafica: magnitud de corriente [A].
@@ -545,9 +600,12 @@ void enviarTeleplot() {
   Serial.print(F(">Torque_relativo_pct:"));
   Serial.println(torqueRelativoPct, 1);
 
-  // Tercera grafica: solo si se dispone de Kt equivalente calibrada.
-  // No fingir unidades N*m si se desconoce la constante.
-  if (ktEquivalenteNmA > 0.0f && isfinite(torqueEstimadoNm)) {
+  // Graficas solicitadas por el profesor: comparar torque objetivo vs
+  // estimado en N*m. Solo cuando Kt haya sido calibrada.
+  if (ktEquivalenteNmA > 0.0f && isfinite(torqueEstimadoNm) &&
+      isfinite(torqueReferenciaNm)) {
+    Serial.print(F(">Torque_objetivo_Nm:"));
+    Serial.println(torqueReferenciaNm, 5);
     Serial.print(F(">Torque_estimado_Nm:"));
     Serial.println(torqueEstimadoNm, 5);
   }
@@ -707,7 +765,8 @@ void controlarPosicion() {
 void controlarCorriente() {
   // Se llama solo despues de actualizar la lectura del ACS712.
   const bool calibrando = etapaCalibracion();
-  if (!calibrando && estado != ACERCAR_90 && estado != SOSTENER_90)
+  if (!calibrando && estado != ACERCAR_90 && estado != SOSTENER_90 &&
+      estado != MODO_TORQUE)
     return;
 
   if (!calibrando && pausaPorCorrienteActiva()) {
@@ -728,8 +787,8 @@ void controlarCorriente() {
   float ff = PWM_FF_BASE + PWM_FF_POR_AMP * referenciaCorrienteA;
   float provisional = ff + KP_CORRIENTE * errorI + integralCorriente;
   const int pwmMax = calibrando ? min(PWM_CAL_MAX, techoPwmCal) :
-                     (estado == SOSTENER_90) ? PWM_MAX_SOSTENER :
-                                                 PWM_MAX_ACERCAR;
+                      (estado == SOSTENER_90 || estado == MODO_TORQUE) ?
+                        PWM_MAX_SOSTENER : PWM_MAX_ACERCAR;
   if (pwmMax < PWM_MIN_CONTROL) {
     motorOFF(); // proteccion prioritaria sobre velocidad
     return;
@@ -846,11 +905,168 @@ void esperarSegundoIR() {
   prepararPID();
 }
 
-// Comandos: S (stop), K valor (Kt N*m/A), I0 valor (corriente sin
-// carga), T (diagnostico textual); no agregan series a Teleplot.
-char bufferSerial[28];
+// En modo torque, NUNCA se llama al PID de posicion; solo PI de corriente.
+// Los limites del encoder se usan como PARADAS DE SEGURIDAD, no control.
+void vigilarModoTorque() {
+  const unsigned long ahora = millis();
+  if (pulsosPorVuelta > 0 && signoAvance != 0) {
+    const float grados = (float)(leerEncoder() - segundoCero) * signoAvance *
+                          360.0f / (float)pulsosPorVuelta;
+    if (grados < ANGULO_MIN_SEGURIDAD || grados > ANGULO_MAX_SEGURIDAD) {
+      fallar(F("TORQUE: ANGULO FUERA DE RANGO"));
+      return;
+    }
+  }
+  const unsigned long dt = ahora - ultimaSupervisionTorque;
+  if (dt >= DT_SUPERVISION_TORQUE_MS) {
+    const long p = leerEncoder();
+    const float pps = (float)labs(p - encoderAnteriorTorque) *
+                      1000.0f / (float)dt;
+    encoderAnteriorTorque = p;
+    ultimaSupervisionTorque = ahora;
+    if (pps > VELOCIDAD_MAX_TORQUE_PPS) {
+      if (muestrasVelAltaTorque < 255) ++muestrasVelAltaTorque;
+    } else {
+      muestrasVelAltaTorque = 0;
+    }
+    if (muestrasVelAltaTorque >= 2) {
+      fallar(F("TORQUE: EXCESO VELOCIDAD"));
+    }
+  }
+}
+
+void reiniciarBusqueda() {
+  detenerTotal();
+  integralPos = 0.0f;
+  torqueObjetivoNm = 0.0f;
+  encoderInicio = leerEncoder();
+  encoderVigilancia = encoderInicio;
+  primerCero = 0;
+  segundoCero = 0;
+  pulsosPorVuelta = 0;
+  signoAvance = 0;
+  const bool lectura = (digitalRead(PIN_IR) == IR_ACTIVO);
+  irRawAnterior = lectura;
+  irEstable = lectura;
+  cambioIR = millis();
+  inicioEstado = millis();
+  ultimoMovimiento = inicioEstado;
+  inicioAltaCorriente = 0;
+  ultimaReduccionCorriente = 0;
+  conteoSobreCorriente = 0;
+  reduccionesEnVentana = 0;
+  estado = BUSCAR_CERO;
+  iniciarVelocidadCal();
+  Serial.println(F("REINICIO AUTOMATICO: BUSCANDO PRIMER IR"));
+}
+
+// Comandos: T torque_Nm (modo de torque independiente), T (diagnostico),
+// P (regresar a secuencia automatica), K valor, I0 valor,
+// CAL masa_kg radio_m corriente_A (calcular Kt con medicion real), S parar.
+// Menu integrado en el mismo Arduino. Se muestra UNA vez, no en cada ciclo.
+// Durante el menu se suspende solo la IMPRESION de graficas, no el PID ni PI.
+enum PasoMenu { ELEGIR_OPCION, PEDIR_TORQUE, PEDIR_KT, PEDIR_I0, PEDIR_CAL };
+PasoMenu pasoMenu = ELEGIR_OPCION;
+
+void mostrarMenu() {
+  Serial.println(F(""));
+  Serial.println(F("======== CONTROL DE TORQUE - EQUIPO 8 ========"));
+  Serial.println(F("1. Ver estado, corriente y torque"));
+  Serial.println(F("2. Especificar torque objetivo [N*m]"));
+  Serial.println(F("3. Torque a cero [T 0]"));
+  Serial.println(F("4. Calcular Kt (masa, radio, corriente)"));
+  Serial.println(F("5. Configurar Kt manualmente"));
+  Serial.println(F("6. Configurar corriente sin carga I0"));
+  Serial.println(F("7. Reiniciar busqueda IR y posicion 90"));
+  Serial.println(F("8. Encender graficas Teleplot"));
+  Serial.println(F("9. DETENER MOTOR (fallo enclavado)"));
+  Serial.println(F("0. Mostrar este menu"));
+  Serial.println(F("Escribe numero y ENTER (o M para volver al menu)."));
+  Serial.println(F("NOTA: torque directo solo tras alcanzar 90 y calibrar Kt."));
+  Serial.print(F("Opcion: "));
+}
+
+void configurarGraficas(bool activar) {
+  graficasTeleplot = activar;
+  EEPROM.update(EEPROM_GRAFICAS_ADDR, activar ? EEPROM_GRAFICAS_ON : 0x00);
+  if (activar) {
+    Serial.println(F("GRAFICAS ON. Series >... para Teleplot en el mismo COM."));
+    Serial.println(F("Para recuperar el menu, enviar M desde monitor serial."));
+    Serial.println(F("Al abrir otro programa en COM, UNO puede reiniciarse."));
+  } else {
+    Serial.println(F("GRAFICAS OFF. Terminal libre para menu."));
+    pasoMenu = ELEGIR_OPCION;
+    mostrarMenu();
+  }
+}
+
+char bufferSerial[64];
 byte longitudSerial = 0;
 unsigned long ultimoCaracterSerial = 0;
+
+bool leerFloatValido(char *texto, float &resultado) {
+  while (*texto == ' ' || *texto == '=' || *texto == '\t') ++texto;
+  char *fin = texto;
+  const double d = strtod(texto, &fin);
+  while (*fin == ' ' || *fin == '\t') ++fin;
+  if (fin == texto || *fin != '\0' || !isfinite(d) ||
+      d < -1000.0 || d > 1000.0) return false;
+  resultado = (float)d;
+  return true;
+}
+
+// Se introducen datos medidos, no se estima Kt con una corriente al azar.
+// Usar CAL m_kg radio_m corriente_manteniendo_A tras medir I0.
+void calcularKtConDatos(char *texto) {
+  float valores[3];
+  for (byte i = 0; i < 3; ++i) {
+    while (*texto == ' ' || *texto == '\t') ++texto;
+    if (!*texto) { Serial.println(F("USO: CAL masa_kg radio_m I_carga_A")); return; }
+    char *fin = texto;
+    const double d = strtod(texto, &fin);
+    if (fin == texto || !isfinite(d)) {
+      Serial.println(F("CAL: DATO INVALIDO")); return;
+    }
+    valores[i] = (float)d;
+    if (i < 2 && *fin != ' ' && *fin != '\t') {
+      Serial.println(F("CAL: SEPARAR CON ESPACIOS")); return;
+    }
+    texto = fin;
+  }
+  while (*texto == ' ' || *texto == '\t') ++texto;
+  if (*texto || valores[0] <= 0.0f || valores[0] > 5.0f ||
+      valores[1] <= 0.0f || valores[1] > 1.0f ||
+      valores[2] <= corrienteSinCargaA + 0.05f ||
+      valores[2] > I_MAX_TORQUE_DIRECTO_A) {
+    Serial.println(F("CAL INVALIDA: m>0, r>0, I_carga>I0+0.05 y <=1A"));
+    return;
+  }
+  const float torqueMedido = valores[0] * GRAVEDAD_M_S2 * valores[1];
+  const float ktCalculada = torqueMedido /
+                            (valores[2] - corrienteSinCargaA);
+  if (!isfinite(ktCalculada) || ktCalculada <= 0.0f ||
+      ktCalculada > 100.0f) {
+    Serial.println(F("CAL: RESULTADO INVALIDO")); return;
+  }
+  if (estado == MODO_TORQUE) {
+    motorOFF();
+    referenciaCorrienteA = 0;
+    sentidoSolicitado = 0;
+    torqueObjetivoNm = 0;
+    // No cambiar Kt mientras el lazo activo gira.
+    fallar(F("CAMBIO CALIBRACION EN MODO TORQUE: REINICIAR"));
+    return;
+  }
+  ktEquivalenteNmA = ktCalculada;
+  guardarCalibracion();
+  Serial.print(F("CAL_m_kg: ")); Serial.println(valores[0], 4);
+  Serial.print(F("CAL_r_m: ")); Serial.println(valores[1], 4);
+  Serial.print(F("CAL_I0_A: ")); Serial.println(corrienteSinCargaA, 4);
+  Serial.print(F("CAL_I_carga_A: ")); Serial.println(valores[2], 4);
+  Serial.print(F("CAL_torque_Nm: ")); Serial.println(torqueMedido, 6);
+  Serial.print(F("CAL_Kt_Nm_A: ")); Serial.println(ktEquivalenteNmA, 6);
+  Serial.println(F("CAL: GUARDADA EEPROM. COPIAR DATOS A README Y CODIGO"));
+}
 
 void procesarComando(char *linea) {
   while (*linea == ' ' || *linea == '\t') ++linea;
@@ -860,6 +1076,71 @@ void procesarComando(char *linea) {
 
   if ((linea[0] == 'S' || linea[0] == 's') && linea[1] == '\0') {
     fallar(F("PARADA POR USUARIO"));
+    return;
+  }
+  if ((linea[0] == 'P' || linea[0] == 'p') && linea[1] == '\0') {
+    if (estado == FALLO) {
+      Serial.println(F("FALLO ENCLAVADO: REVISAR Y REINICIAR ARDUINO"));
+    } else {
+      reiniciarBusqueda();
+    }
+    return;
+  }
+  if ((linea[0] == 'C' || linea[0] == 'c') &&
+      (linea[1] == 'A' || linea[1] == 'a') &&
+      (linea[2] == 'L' || linea[2] == 'l') &&
+      (linea[3] == ' ' || linea[3] == '\t')) {
+    calcularKtConDatos(linea + 4);
+    return;
+  }
+  if ((linea[0] == 'T' || linea[0] == 't') &&
+      (linea[1] == ' ' || linea[1] == '=')) {
+    float tau = 0.0f;
+    if (!leerFloatValido(linea + 2, tau)) {
+      Serial.println(F("USO: T 0.05 (N*m); T 0 para liberar")); return;
+    }
+    if (estado == FALLO) {
+      Serial.println(F("FALLO ENCLAVADO: REINICIAR ARDUINO")); return;
+    }
+    // Requerir la secuencia completa para conocer el angulo y las barreras.
+    if (estado != SOSTENER_90 && estado != MODO_TORQUE) {
+      Serial.println(F("MODO TORQUE SOLO TRAS ALCANZAR 90 GRADOS")); return;
+    }
+    if (ktEquivalenteNmA <= 0.0f) {
+      Serial.println(F("TORQUE RECHAZADO: CALIBRAR Kt PRIMERO")); return;
+    }
+    const float iReq = (fabsf(tau) < 0.00001f) ? 0.0f :
+                       fabsf(tau) / ktEquivalenteNmA + corrienteSinCargaA;
+    if (!isfinite(iReq) || iReq > I_MAX_TORQUE_DIRECTO_A ||
+        (iReq > 0.0f && iReq < I_MIN_ACTIVACION_A)) {
+      Serial.print(F("TORQUE RECHAZADO, I_REQUERIDA_A: "));
+      Serial.println(iReq, 3);
+      Serial.println(F("FUERA DEL RANGO DEL PI O DEL LIMITE PROVISIONAL"));
+      return;
+    }
+    // Evita que cambiar bruscamente el modo aplique el PI acumulado.
+    if (estado != MODO_TORQUE) {
+      detenerTotal();
+      estado = MODO_TORQUE;
+    }
+    integralCorriente = 0.0f;
+    integralPos = 0.0f;
+    torqueObjetivoNm = tau;
+    referenciaCorrienteA = iReq;
+    sentidoSolicitado = (tau > 0.0f) ? 1 : (tau < 0.0f ? -1 : 0);
+    if (fabsf(tau) < 0.00001f) {
+      motorOFF();
+      referenciaCorrienteA = 0.0f;
+      sentidoSolicitado = 0;
+    }
+    ultimaSupervisionTorque = millis();
+    encoderAnteriorTorque = leerEncoder();
+    muestrasVelAltaTorque = 0;
+    Serial.print(F("MODO TORQUE DIRECTO: OBJ_Nm="));
+    Serial.print(torqueObjetivoNm, 5);
+    Serial.print(F(" I_OBJ_A="));
+    Serial.println(referenciaCorrienteA, 3);
+    Serial.println(F("SIN PID DE POSICION; SIN TIEMPO MAXIMO. VIGILAR MOTOR"));
     return;
   }
   if ((linea[0] == 'T' || linea[0] == 't') && linea[1] == '\0') {
@@ -891,8 +1172,12 @@ void procesarComando(char *linea) {
   double valor = strtod(texto, &fin);
   while (*fin == ' ') ++fin;
   if (fin == texto || *fin != '\0' || !isfinite(valor) ||
-      valor < 0.0 || valor > (esK ? 1000.0 : 5.0)) {
+      valor < 0.0 || valor > (esK ? 100.0 : 3.0)) {
     Serial.println(F("PARAMETRO INVALIDO"));
+    return;
+  }
+  if (estado == MODO_TORQUE) {
+    Serial.println(F("SALIR DE MODO TORQUE CON P ANTES DE CAMBIAR K/I0"));
     return;
   }
   if (esK) {
@@ -904,6 +1189,127 @@ void procesarComando(char *linea) {
     Serial.print(F("Corriente_sin_carga_A: "));
     Serial.println(corrienteSinCargaA, 3);
   }
+  if (esK && ktEquivalenteNmA == 0.0f) {
+    EEPROM.update(0, 0); // invalida firma; no recargar Kt vieja al reiniciar
+    Serial.println(F("Kt DESACTIVADA; EEPROM INVALIDADA"));
+  } else if (ktEquivalenteNmA > 0.0f) {
+    guardarCalibracion();
+    Serial.println(F("CALIBRACION GUARDADA EEPROM"));
+  }
+}
+
+// Solo convierte entradas del menu en los comandos que YA entiende el Arduino.
+// No cambia el regulador, estados del motor ni limites de proteccion.
+void comandoDesdeMenu(const char *prefijo, const char *dato) {
+  char comando[70];
+  strncpy(comando, prefijo, sizeof(comando) - 1);
+  comando[sizeof(comando) - 1] = '\0';
+  strncat(comando, dato, sizeof(comando) - strlen(comando) - 1);
+  procesarComando(comando);
+}
+
+void gestionarLineaSerial(char *linea) {
+  while (*linea == ' ' || *linea == '\t') ++linea;
+  size_t n = strlen(linea);
+  while (n && (linea[n-1] == ' ' || linea[n-1] == '\t'))
+    linea[--n] = '\0';
+  if (!n) return;
+
+  if ((linea[0] == 'M' || linea[0] == 'm') && linea[1] == '\0') {
+    pasoMenu = ELEGIR_OPCION;
+    if (graficasTeleplot) configurarGraficas(false);
+    else mostrarMenu();
+    return;
+  }
+  if (linea[0] == '8' && linea[1] == '\0') {
+    configurarGraficas(!graficasTeleplot);
+    return;
+  }
+  // En modo graficas tambien se aceptan los comandos antiguos si el cliente
+  // conectado puede transmitir texto serial. Para menu enviar M.
+  if (graficasTeleplot) {
+    procesarComando(linea);
+    return;
+  }
+  if (pasoMenu != ELEGIR_OPCION) {
+    switch (pasoMenu) {
+      case PEDIR_TORQUE: comandoDesdeMenu("T ", linea); break;
+      case PEDIR_KT: comandoDesdeMenu("K ", linea); break;
+      case PEDIR_I0: comandoDesdeMenu("I0 ", linea); break;
+      case PEDIR_CAL: comandoDesdeMenu("CAL ", linea); break;
+      default: break;
+    }
+    pasoMenu = ELEGIR_OPCION;
+    mostrarMenu();
+    return;
+  }
+
+  // Compatible con comandos anteriores, p.ej. 'T 0.05' o 'CAL 0.2 0.05 0.8'.
+  if (linea[1] != '\0' || (linea[0] < '0' || linea[0] > '9')) {
+    procesarComando(linea);
+    mostrarMenu();
+    return;
+  }
+  switch (linea[0]) {
+    case '0': mostrarMenu(); break;
+    case '1': {
+      Serial.print(F("ESTADO MOTOR: "));
+      switch (estado) {
+        case BUSCAR_CERO: Serial.println(F("BUSCAR_CERO")); break;
+        case PAUSA_PRIMER_IR: Serial.println(F("PAUSA_PRIMER_IR")); break;
+        case MEDIR_VUELTA: Serial.println(F("MEDIR_VUELTA")); break;
+        case PAUSA_SEGUNDO_IR: Serial.println(F("PAUSA_SEGUNDO_IR")); break;
+        case ACERCAR_90: Serial.println(F("ACERCAR_90")); break;
+        case SOSTENER_90: Serial.println(F("SOSTENER_90")); break;
+        case MODO_TORQUE: Serial.println(F("MODO_TORQUE")); break;
+        case FALLO: Serial.println(F("FALLO")); break;
+      }
+      Serial.print(F("Kt [Nm/A]: ")); Serial.println(ktEquivalenteNmA, 6);
+      Serial.print(F("I0 [A]: ")); Serial.println(corrienteSinCargaA, 3);
+      char cmdT[] = "T";
+      procesarComando(cmdT);
+      mostrarMenu();
+      break;
+    }
+    case '2':
+      pasoMenu = PEDIR_TORQUE;
+      Serial.println(F("Torque objetivo en N*m (ej. 0.05, -0.05 o 0):"));
+      break;
+    case '3': {
+      char cmd[] = "T 0";
+      procesarComando(cmd);
+      mostrarMenu();
+      break;
+    }
+    case '4':
+      pasoMenu = PEDIR_CAL;
+      Serial.println(F("Ingresa MASA_kg RADIO_m CORRIENTE_A, separados por espacios:"));
+      break;
+    case '5':
+      pasoMenu = PEDIR_KT;
+      Serial.println(F("Introduce Kt calibrada [N*m/A]:"));
+      break;
+    case '6':
+      pasoMenu = PEDIR_I0;
+      Serial.println(F("Introduce corriente SIN carga [A]:"));
+      break;
+    case '7': {
+      char cmd[] = "P";
+      procesarComando(cmd);
+      mostrarMenu();
+      break;
+    }
+    case '9': {
+      char cmd[] = "S";
+      procesarComando(cmd);
+      mostrarMenu();
+      break;
+    }
+    default:
+      Serial.println(F("Opcion desconocida"));
+      mostrarMenu();
+      break;
+  }
 }
 
 void recibirSerial() {
@@ -912,7 +1318,7 @@ void recibirSerial() {
     if (c == '\n' || c == '\r') {
       if (longitudSerial) {
         bufferSerial[longitudSerial] = '\0';
-        procesarComando(bufferSerial);
+        gestionarLineaSerial(bufferSerial);
         longitudSerial = 0;
       }
     } else if (longitudSerial < sizeof(bufferSerial) - 1) {
@@ -922,7 +1328,7 @@ void recibirSerial() {
   }
   if (longitudSerial && millis() - ultimoCaracterSerial > 180UL) {
     bufferSerial[longitudSerial] = '\0';
-    procesarComando(bufferSerial);
+    gestionarLineaSerial(bufferSerial);
     longitudSerial = 0;
   }
 }
@@ -942,6 +1348,8 @@ void setup() {
   pinMode(PIN_IR, INPUT_PULLUP);
   pinMode(PIN_ACS, INPUT);
   Serial.begin(115200);
+  graficasTeleplot = (EEPROM.read(EEPROM_GRAFICAS_ADDR) == EEPROM_GRAFICAS_ON);
+  cargarCalibracion();
 
   calibrarACS712();
   // Con corriente cero el ACS712-05B debe quedar cerca de Vcc/2.
@@ -973,8 +1381,15 @@ void setup() {
   Serial.print(F("VELOCIDAD_CAL_PPS_OBJ: "));
   Serial.println(VELOCIDAD_CAL_PPS, 1);
   Serial.println(F("CONTROL CORRIENTE/TORQUE DISPONIBLE EN PID"));
+  Serial.println(F("COMANDOS: K valor, I0 valor, CAL m r I, T tau, P, S"));
+  Serial.println(F("T tau SOLO TRAS 90 GRADOS, SIN CONTROL DE POSICION"));
   if (ktEquivalenteNmA <= 0.0f)
     Serial.println(F("Kt SIN CALIBRAR: TORQUE NO SE GRAFICA. CONFIGURAR K valor"));
+  if (graficasTeleplot) {
+    Serial.println(F("GRAFICAS TELEPLOT ACTIVADAS DESDE EEPROM. Enviar M para menu."));
+  } else {
+    mostrarMenu();
+  }
 }
 
 void loop() {
@@ -994,6 +1409,11 @@ void loop() {
         if (estado == MEDIR_VUELTA && nuevaCorriente) controlarCorriente();
         break;
       case PAUSA_SEGUNDO_IR: esperarSegundoIR(); break;
+      case MODO_TORQUE:
+        vigilarModoTorque();
+        if (estado == MODO_TORQUE && nuevaCorriente)
+          controlarCorriente();
+        break;
       case ACERCAR_90:
       case SOSTENER_90:
         controlarPosicion();
