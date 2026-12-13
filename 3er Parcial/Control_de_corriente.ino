@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 const byte PIN_IN3 = 9;   // PWM en IN3, ENB con jumper
 const byte PIN_IN4 = 8;
@@ -60,6 +62,29 @@ const float ANGULO_MAX_SEGURIDAD = 210.0f;
 const float SENSIBILIDAD_ACS = 0.185f;
 const float VREF_ADC = 5.0f;
 const float ALFA_CORRIENTE = 0.20f;
+
+// =======================================================
+// CONSTANTE DE TORQUE (CALIBRACION OBLIGATORIA)
+// =======================================================
+// Unidad: N*m/A, torque del EJE DE SALIDA por amperio.
+// No existe un valor confiable identificado para el XS-451.
+// 0.0 = NO CALIBRADO: nunca se inventa un torque.
+// Puedes cambiarlo aqui o enviar, por ejemplo, K 0.12
+// SOLO cuando hayas medido tu Kt equivalente real.
+const float KT_EQUIVALENTE_INICIAL_NM_A = 0.0f;
+
+// Corriente medida en vacio con el mismo montaje, en A.
+// Debe obtenerse experimentalmente; no es el offset ADC.
+// Opcional: comando I0 0.15 (ejemplo, NO valor real).
+const float I_SIN_CARGA_INICIAL_A = 0.0f;
+
+// Estos valores son variables para poder ajustarlos por Serial
+// sin detener el ciclo ni agregar otra grafica a Teleplot.
+float ktEquivalenteNmA = KT_EQUIVALENTE_INICIAL_NM_A;
+float corrienteSinCargaA = I_SIN_CARGA_INICIAL_A;
+float corrienteTorqueA = 0.0f;
+float torqueEstimadoNm = NAN;
+
 const unsigned long DT_CORRIENTE_MS = 100UL;
 const unsigned long DT_TELEPLOT_MS = 200UL;
 // 0 = proteccion software DESACTIVADA porque no conocemos
@@ -211,6 +236,18 @@ void actualizarCorriente() {
                  SENSIBILIDAD_ACS;
   corrienteFiltrada = ALFA_CORRIENTE * corrienteRaw +
                       (1.0f - ALFA_CORRIENTE) * corrienteFiltrada;
+
+  // Utilizacion real de Kt para estimar el torque equivalente:
+  //     tau = Kt_equiv * max(0, |I_fuente| - I_sin_carga)
+  // Advertencia: solo orientativo si el ACS712 esta en VS del
+  // L298N, y NO representa torque real durante el frenado PWM.
+  corrienteTorqueA = fabs(corrienteFiltrada) - corrienteSinCargaA;
+  if (corrienteTorqueA < 0.0f) corrienteTorqueA = 0.0f;
+  if (ktEquivalenteNmA > 0.0f && pwmActual > 0) {
+    torqueEstimadoNm = ktEquivalenteNmA * corrienteTorqueA;
+  } else {
+    torqueEstimadoNm = NAN;
+  }
 }
 
 void enviarTeleplot() {
@@ -228,10 +265,91 @@ void fallar(const __FlashStringHelper *mensaje) {
   Serial.println(mensaje);
 }
 
+// =======================================================
+// COMANDOS OPCIONALES (NO SON NECESARIOS PARA ARRANCAR)
+//  S            parada por software
+//  K 0.12       fijar Kt equivalente en N*m/A (ejemplo)
+//  I0 0.15      corriente sin carga en amperios (ejemplo)
+//  T            imprimir una sola lectura de torque
+// Solo Corriente_A se envia a Teleplot como serie grafica.
+// =======================================================
+char lineaSerial[28];
+byte largoLinea = 0;
+unsigned long ultimoCaracterSerial = 0;
+
+void procesarComando(char *linea) {
+  while (*linea == ' ' || *linea == '\t') ++linea;
+  size_t n = strlen(linea);
+  while (n > 0 && (linea[n - 1] == ' ' ||
+                   linea[n - 1] == '\t')) linea[--n] = '\0';
+
+  if ((linea[0] == 'S' || linea[0] == 's') && linea[1] == '\0') {
+    fallar(F("PARADA POR USUARIO"));
+    return;
+  }
+
+  if ((linea[0] == 'T' || linea[0] == 't') && linea[1] == '\0') {
+    Serial.print(F("CORRIENTE_FUENTE_A: "));
+    Serial.println(corrienteFiltrada, 3);
+    if (ktEquivalenteNmA > 0.0f && isfinite(torqueEstimadoNm)) {
+      Serial.print(F("TORQUE_EQUIVALENTE_ESTIMADO_Nm: "));
+      Serial.println(torqueEstimadoNm, 5);
+    } else {
+      Serial.println(F("TORQUE: SIN CALIBRAR Kt O SIN PWM"));
+    }
+    return;
+  }
+
+  bool comandoKt = (linea[0] == 'K' || linea[0] == 'k') &&
+                   (linea[1] == ' ' || linea[1] == '=');
+  bool comandoI0 = (linea[0] == 'I' || linea[0] == 'i') &&
+                   linea[1] == '0' &&
+                   (linea[2] == ' ' || linea[2] == '=');
+
+  if (comandoKt || comandoI0) {
+    char *numero = linea + (comandoKt ? 2 : 3);
+    while (*numero == ' ' || *numero == '=') ++numero;
+    char *fin = numero;
+    double valor = strtod(numero, &fin);
+    while (*fin == ' ') ++fin;
+    if (fin == numero || *fin != '\0' || !isfinite(valor) ||
+        valor < 0.0 || valor > (comandoKt ? 1000.0 : 5.0)) {
+      Serial.println(F("PARAMETRO INVALIDO"));
+      return;
+    }
+    if (comandoKt) {
+      ktEquivalenteNmA = (float)valor;
+      Serial.print(F("Kt_equivalente_Nm_A = "));
+      Serial.println(ktEquivalenteNmA, 6);
+    } else {
+      corrienteSinCargaA = (float)valor;
+      Serial.print(F("I_sin_carga_A = "));
+      Serial.println(corrienteSinCargaA, 3);
+    }
+  }
+}
+
 void revisarParadaSerial() {
   while (Serial.available() > 0) {
     char c = Serial.read();
-    if (c == 'S' || c == 's') fallar(F("PARADA POR USUARIO"));
+    if (c == '\r' || c == '\n') {
+      if (largoLinea > 0) {
+        lineaSerial[largoLinea] = '\0';
+        procesarComando(lineaSerial);
+        largoLinea = 0;
+      }
+    } else if (largoLinea < sizeof(lineaSerial) - 1) {
+      lineaSerial[largoLinea++] = c;
+      ultimoCaracterSerial = millis();
+    } else {
+      largoLinea = 0;
+    }
+  }
+  // Para terminales que no envian salto de linea.
+  if (largoLinea > 0 && millis() - ultimoCaracterSerial > 180UL) {
+    lineaSerial[largoLinea] = '\0';
+    procesarComando(lineaSerial);
+    largoLinea = 0;
   }
 }
 
@@ -493,6 +611,9 @@ void setup() {
   ultimoTeleplot = inicioEstado;
   estado = BUSCAR_CERO;
   Serial.println(F("BUSCANDO PRIMER INFRARROJO"));
+  if (ktEquivalenteNmA <= 0.0f) {
+    Serial.println(F("Kt SIN CALIBRAR. Use K valor para configurarlo."));
+  }
 }
 
 void loop() {
