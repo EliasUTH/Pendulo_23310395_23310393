@@ -1,7 +1,7 @@
 Control de posición a 90° con PID y medición de corriente
 Proyecto de control de un motorreductor DC XS-451 de 12 V mediante Arduino UNO, L298N, encoder, sensor infrarrojo y ACS712 de 5 A. El sistema aprende cuántos pulsos del encoder corresponden a una vuelta del eje, se posiciona a 90° respecto a la referencia infrarroja y continúa corrigiendo desviaciones mediante un PID de posición.
 
-La única gráfica de Teleplot es la corriente leída por el ACS712 (Corriente_A). No se utiliza pantalla LCD ni se grafican otras variables.
+La única gráfica de Teleplot es la corriente leída por el ACS712 (Corriente_A). El código también permite configurar una constante de torque equivalente Kt y consultar una estimación orientativa de torque mediante un comando serial, sin agregar una segunda gráfica. No se utiliza pantalla LCD.
 Objetivo
 Calibrar una referencia angular mediante el infrarrojo, medir los pulsos de una vuelta completa y mantener una posición de 90° frente a perturbaciones dentro de la capacidad real del motor, el puente H y la fuente. La lectura de corriente permite observar cómo cambia el consumo durante la búsqueda, el giro, el posicionamiento y las correcciones.
 Componentes
@@ -59,7 +59,27 @@ El puerto serial funciona a 115200 baudios. La única serie para Teleplot es:
 >Corriente_A:0.325
 El número anterior es un ejemplo; la lectura real puede ser positiva o negativa según el sentido de circulación, el offset y el ruido. Teleplot grafica Corriente_A aproximadamente cada 200 ms. Los mensajes de texto sobre cambios de estado o errores no agregan nuevas gráficas.
 
-Esta implementación no calcula torque en N·m ni cierra un lazo PI de corriente. Para estimar torque hacen falta una constante de torque calibrada y una medición de corriente apropiada.
+El código puede calcular una estimación orientativa de torque en N·m cuando se configura una constante Kt obtenida experimentalmente. El valor inicial de Kt es 0.0 (sin calibrar), así que no se inventan datos de torque. No hay un lazo PI de corriente: el motor sigue controlado por el PID de posición a 90°.
+Constante de torque en el programa
+Se usan estas variables en src/main.cpp:
+const float KT_EQUIVALENTE_INICIAL_NM_A = 0.0f; // Calibrar
+const float I_SIN_CARGA_INICIAL_A = 0.0f;       // Medir
+Cuando Kt > 0, la estimación interna de torque equivalente se calcula como:
+I_util = max(0, abs(Corriente_A) - I_sin_carga)
+Torque_estimado_Nm = Kt_equivalente_Nm_A * I_util
+Importante sobre la física: esto no es una medición directa del torque. El ACS712 está colocado en la fuente del L298N, así que mide corriente de alimentación, no la corriente de armadura durante todo el ciclo PWM. Por tanto, Kt_equivalente tendría que calibrarse experimentalmente para este montaje, y puede cambiar su validez con el PWM y el régimen de funcionamiento. Tampoco representa la fuerza que el motor puede sostener durante el frenado eléctrico con PWM cero. Para medir torque electromagnético mediante la constante física del motor, se requiere medir la corriente real del devanado con la técnica adecuada.
+
+Si se dispone de una prueba mecánica controlada con una fuerza perpendicular aplicada a un brazo de longitud r, el torque aplicado es tau = m * 9.81 * r (m en kg; r en m). Una estimación equivalente de Kt puede obtenerse al dividir ese torque entre el incremento de corriente medido respecto al ensayo sin carga, solo si la relación se valida en las mismas condiciones. Evita bloquear el eje o ejercer fuerza con la mano.
+
+Puedes modificar las dos constantes directamente en el código o usar los comandos opcionales siguientes; los valores introducidos por serial se pierden al reiniciar el Arduino:
+Comando serial	Función
+K 0.12	Asignar Kt = 0.12 N·m/A solo a modo de ejemplo, no es un valor verificado del XS-451.
+I0 0.15	Asignar I_sin_carga = 0.15 A solo a modo de ejemplo.
+T	Mostrar una sola vez la corriente y, si está calibrado, el torque equivalente estimado.
+S	Detener el sistema por software.
+
+
+La única señal que sigue graficando Teleplot es >Corriente_A:valor. Los resultados de T se imprimen como texto de diagnóstico y no generan otra curva.
 Instalación con PlatformIO
 Estructura sugerida:
 Control_de_torque/
@@ -83,7 +103,7 @@ monitor_speed = 115200
 6. Observa únicamente Corriente_A durante la secuencia automática. Si ya había otras gráficas de una sesión anterior, elimínalas del panel.
 No abras Teleplot y el Monitor Serial de PlatformIO sobre el mismo puerto simultáneamente. Abrir el puerto serie puede reiniciar un Arduino UNO; en ese caso la secuencia automática vuelve a comenzar.
 Comando de parada
-Envía S o s por el puerto serie para solicitar una parada por software. El programa entra en estado de fallo y deja de accionar el motor. Para volver a ejecutar toda la secuencia es necesario reiniciar el Arduino después de revisar que sea seguro hacerlo.
+Envía S o s por el puerto serie para solicitar una parada por software. Solo el comando S hace que el programa entre en estado de fallo y desactive el motor. Para volver a ejecutar toda la secuencia es necesario reiniciar el Arduino después de revisar que sea seguro hacerlo. También se admiten K, I0 y T para configurar y consultar la estimación de torque; estos comandos no detienen el motor ni modifican el PID de posición.
 
 Este comando no sustituye un interruptor físico de emergencia.
 Parámetros principales
@@ -95,6 +115,8 @@ Los parámetros de ajuste están al inicio de src/main.cpp:
 - MIN_PULSOS_VUELTA = 180, MAX_PULSOS_VUELTA = 1200: límites de calibración de una vuelta.
 - TIMEOUT_ENCODER_MS = 2500: vigilancia de ausencia de pulsos en las condiciones contempladas por el programa.
 - SENSIBILIDAD_ACS = 0.185: sensibilidad nominal del ACS712 de 5 A, en V/A.
+- KT_EQUIVALENTE_INICIAL_NM_A = 0.0: constante de torque equivalente todavía sin calibrar.
+- I_SIN_CARGA_INICIAL_A = 0.0: corriente de referencia sin carga pendiente de medir.
 - LIMITE_CORRIENTE_A = 0.0: protección de sobrecorriente por software deshabilitada de manera predeterminada.
 No aumentes el PWM ni habilites un límite de corriente arbitrario sin verificar las especificaciones y el consumo real del motor, el puente H y la fuente. El promedio del ACS712 puede no detectar picos rápidos de corriente.
 Precauciones
@@ -105,6 +127,6 @@ Precauciones
 - La protección de corriente por software está deshabilitada inicialmente y el ACS712 no es un dispositivo de protección.
 - Ante calentamiento, vibraciones, ruidos extraños o errores de encoder, detén el montaje y revisa el hardware antes de repetir la prueba.
 Estado del proyecto
-Implementado: búsqueda del cero por infrarrojo, aprendizaje de pulsos por vuelta, posicionamiento a 90°, PID de aproximación y retención, medición filtrada con ACS712 y gráfica exclusiva de corriente en Teleplot.
+Implementado: búsqueda del cero por infrarrojo, aprendizaje de pulsos por vuelta, posicionamiento a 90°, PID de aproximación y retención, medición filtrada con ACS712, gráfica exclusiva de corriente en Teleplot y cálculo opcional de torque equivalente con Kt calibrable.
 
-Pendiente de validación experimental: precisión angular bajo carga, constantes PID definitivas, límites eléctricos y térmicos, y calibración de corriente frente a un instrumento de referencia.
+Pendiente de validación experimental: precisión angular bajo carga, constantes PID definitivas, límites eléctricos y térmicos, calibración de corriente frente a un instrumento de referencia y determinación de Kt equivalente bajo condiciones controladas.
