@@ -1,150 +1,241 @@
-Control de posición y corriente/torque con Arduino UNO
-Motorreductor XS-451 de 12 V · Encoder · Sensor infrarrojo · ACS712 · L298N · PlatformIO · Teleplot
+Control de posición y torque — Equipo 8 | Microrobótica
+Arduino UNO R3 · Motorreductor XS-451 (12 V) · Encoder · Infrarrojo · ACS712-05B · L298N · PlatformIO · Teleplot
 
-Este proyecto controla la posición angular de un motorreductor de corriente directa mediante dos lazos en cascada: un PID de posición (encoder) y un PI de corriente (ACS712). El sistema detecta una marca de referencia, mide los pulsos de una vuelta completa, se desplaza a 90° y trata de conservar esa posición ante perturbaciones externas.
+Proyecto académico de control de posición y regulación de corriente/torque, con calibración angular automática, menú serial integrado en main.cpp y visualización de corriente y torque estimado en Teleplot.
+Versión documentada: main.cpp con menú serial y sin detención automática a los 15 segundos en el modo de torque. Se mantienen las protecciones programadas por corriente, velocidad y recorrido. No significa que el motor sea apto para mantener una carga por tiempo ilimitado.
 
-Además, transmite a Teleplot la corriente del motor y un indicador de torque relativo. Si se proporciona una constante de torque equivalente calibrada, también calcula una estimación del torque en N·m.
-Estado: prototipo experimental. El indicador de torque relativo no mide directamente torque mecánico y los límites de corriente del programa no son especificaciones certificadas del motor o del puente H.
-
-1. Funcionamiento
-1. Búsqueda del primer infrarrojo: el motor gira a velocidad reducida hasta detectar la marca de referencia y la toma como 0°.
-2. Pausa de 2 segundos: el motor se detiene.
-3. Calibración de 360°: completa una vuelta hasta volver a detectar la marca infrarroja; cuenta los pulsos del encoder para calcular la relación pulsos/vuelta real del montaje.
-4. Posicionamiento: avanza desde el segundo cero hasta 90°, con un PID configurado para aproximación suave.
-5. Mantenimiento: cambia a las ganancias del PID de sujeción e intenta corregir cualquier desviación mediante una referencia de corriente que regula el PI interno.
-6. Monitoreo: envía las señales a Teleplot durante todo el proceso.
-En las dos etapas de calibración, el programa usa la velocidad calculada mediante el encoder para aumentar la corriente solicitada cuando pierde velocidad (por ejemplo, durante una subida) y disminuirla cuando el motor acelera. Esto no garantiza que pueda vencer cualquier carga.
-2. Componentes
-Componente	Función
-Arduino UNO R3	Control de la secuencia, PID/PI y comunicación serial
-Motorreductor DC XS-451, 12 V	Accionamiento mecánico
-Encoder de dos canales (A/B)	Conteo de pulsos y estimación de posición/velocidad
-Sensor infrarrojo digital	Referencia física de 0° y detección de cada vuelta
-Puente H L298N, canal B	Control de dirección y PWM
-Sensor ACS712-05B (5 A)	Medición aproximada de corriente del cable del motor
+1. Objetivo
+Desarrollar un sistema que:
+1. Localice la referencia física de 0° mediante un sensor infrarrojo.
+2. Complete una revolución hasta la segunda detección del sensor y calcule los pulsos reales del encoder por vuelta.
+3. Se posicione lentamente en 90° utilizando un PID de posición.
+4. Intente mantener esa posición con un PI interno de corriente.
+5. Permita cambiar a un modo independiente de torque, introduciendo un valor objetivo en N·m desde un menú serial.
+6. Muestre en Teleplot la corriente, un indicador relativo y la comparación entre torque objetivo y torque estimado.
+En modo torque directo se desactiva el PID de posición. El eje puede girar, bajar la carga o sobrepasar los 90°. Un controlador de torque no equivale a un freno de retención.
+2. Materiales
+Elemento	Uso
+Arduino UNO R3	Control y lectura de sensores
+Motorreductor XS-451 de 12 V	Actuador
+Encoder integrado o acoplado	Medición de posición y velocidad
+Sensor infrarrojo digital	Detección de una marca por revolución
+L298N	Puente H para accionar el motor
+ACS712-05B (5 A)	Medición aproximada de corriente del motor
 Fuente de 12 V con limitación de corriente	Alimentación del motor
-Cable USB	Programación y datos para Teleplot
+Brazo, masa conocida y soporte mecánico	Ensayo de calibración de torque
+Cable USB y computadora con VS Code	Programación y monitoreo
 
 
-La capacidad de medición de 5 A del ACS712 NO significa que el motor o el L298N puedan trabajar a 5 A.
+El rango de 5 A del ACS712 no es la corriente admisible del motor ni del L298N.
 3. Conexiones
-Señal	Pin Arduino / conexión
-L298N IN3	D9 (salida digital)
-L298N IN4	D8 (salida digital)
-L298N ENB	D10 (PWM), retirar jumper ENB
-Encoder A	D2 (interrupción)
-Encoder B	D3
-Infrarrojo OUT	D4 (activo en LOW)
-ACS712 OUT	A0
-ACS712 VCC / GND	5 V / GND del Arduino
-Fuente positiva 12 V	VS / alimentación de motor del L298N
-Fuente negativa 12 V	GND del L298N
-Tierras	GND de fuente, L298N y Arduino en común
+Arduino UNO y puente H
+Señal	Pin del Arduino	Conexión
+IN3	D9	L298N, entrada de sentido
+IN4	D8	L298N, entrada de sentido
+ENB	D10 (PWM)	L298N, retirar el jumper ENB
+Encoder A	D2	Entrada con interrupción
+Encoder B	D3	Lectura de dirección
+IR OUT	D4	Sensor infrarrojo digital, activo en LOW
+ACS712 OUT	A0	Salida analógica del sensor
+ACS712 VCC	5 V	Alimentación del sensor
+ACS712 GND	GND	Tierra común
 
 
-Circuito de medición de corriente del motor:
-L298N OUT3 ── ACS712 IP+  [sensor]  IP- ── terminal 1 del motor
-L298N OUT4 ──────────────────────────────── terminal 2 del motor
-El ACS712 se instala en serie con un cable del motor, no en serie con el positivo general de la fuente. Nunca conectes OUT3 ni OUT4 directamente a GND. Revisa además la alimentación lógica y el jumper de 5 V del L298N según tu módulo específico.
+Potencia y medición de corriente
+Fuente +12 V  ──────────────────> L298N VS (+12 V)
+Fuente GND    ──────────────────> L298N GND ───> Arduino GND
+
+L298N OUT3 ──> ACS712 IP+  [sensor]  ACS712 IP- ──> Motor terminal 1
+L298N OUT4 ────────────────────────────────────> Motor terminal 2
+
+ACS712 OUT ──> Arduino A0
+ACS712 VCC ──> Arduino 5 V
+ACS712 GND ──> Arduino GND
+El ACS712 va en serie con uno de los cables del motor, no en serie con el positivo de alimentación del puente H en esta versión. No conectar OUT3 u OUT4 a GND. Verificar polaridad, cableado y alimentación antes de energizar el motor.
 4. Estructura del proyecto
 Control_de_torque/
 ├── platformio.ini
 ├── README.md
 └── src/
     └── main.cpp
-Configuración de platformio.ini:
+Todo el control y el menú están dentro de src/main.cpp. No hace falta un puente serial en Python.
+platformio.ini
 [env:uno]
 platform = atmelavr
 board = uno
 framework = arduino
-
 monitor_speed = 115200
 upload_port = COM6
 monitor_port = COM6
-COM6 es el puerto usado anteriormente. Si Windows asigna otro puerto, modifica upload_port y monitor_port. El código utiliza únicamente el framework Arduino y bibliotecas estándar incluidas con él.
-5. Instalación y ejecución
-1. Instala Visual Studio Code con la extensión PlatformIO IDE y la extensión Teleplot.
-2. Abre la carpeta Control_de_torque en VS Code.
-3. Verifica que src/main.cpp y platformio.ini correspondan a esta versión.
-4. Conecta el Arduino y pulsa Build (✓) en PlatformIO.
-5. Cierra Teleplot y el monitor serial antes de pulsar Upload (→), para que el puerto COM esté disponible.
-6. Abre Teleplot en el puerto del Arduino a 115200 baudios.
-7. Al abrir el puerto, el Arduino puede reiniciarse y comenzar la búsqueda del primer infrarrojo.
-Prueba primero sin carga y después con una carga pequeña, apoyada mecánicamente. Evita dejar pesos suspendidos sin una retención independiente del motor.
-6. Gráficas de Teleplot
-El programa envía los datos cada 200 ms en el formato de Teleplot:
->Corriente_A:0.850
->Torque_relativo_pct:85.0
-Estas dos señales se transmiten desde el arranque, incluso si la constante de torque todavía no está calibrada.
-Serie	Unidad	Interpretación
-Corriente_A	A	Magnitud aproximada y filtrada de la corriente medida por el ACS712
-Torque_relativo_pct	% de una base de corriente	Indicador proporcional a la corriente útil. No es el porcentaje del torque máximo del motor.
-Torque_estimado_Nm	N·m	Estimación opcional; solo se transmite si Kt es positiva y está configurada
+COM6 es el puerto utilizado durante el desarrollo; comprobarlo en el Administrador de dispositivos si el Arduino aparece con otro número. El programa incluye EEPROM.h, incluida con el framework Arduino; no requiere una dependencia adicional de PlatformIO.
+
+Carga: abrir el proyecto en PlatformIO, compilar con Build, subir con Upload y abrir el monitor serial a 115200 baudios. Cerrar otros programas conectados al mismo puerto antes de cargarlo.
+
+Si cuesta escribir en el monitor serial de PlatformIO, es posible agregar:
+monitor_filters = send_on_enter
+monitor_echo = yes
+Se escriben los comandos dentro del monitor serial, no en PowerShell directamente.
+5. Secuencia automática
+INICIO
+   │
+   ▼
+Buscar marca IR → fijar primer cero (0°)
+   │
+   ▼
+Pausa de 2 segundos
+   │
+   ▼
+Dar una vuelta hasta detectar de nuevo la marca IR
+   │   └─ Contar pulsos del encoder → pulsos por vuelta
+   ▼
+Pausa breve
+   │
+   ▼
+Acercamiento lento a 90° (PID posición + PI corriente)
+   │
+   ▼
+Sostener 90° (PID posición + PI corriente)
+   │
+   └─ Menú: entrar a MODO TORQUE (PI corriente, SIN PID posición)
+Durante las etapas de búsqueda y vuelta, el programa mide la velocidad en pulsos por segundo y modifica la referencia de corriente: pide más cuando disminuye la velocidad, y reduce la demanda cuando el eje gira con menos resistencia. Esta respuesta está limitada por los valores de protección.
+6. Arquitectura de control
+6.1 Control de posición
+El encoder permite calcular la posición a partir de los pulsos medidos por revolución:
+ángulo = (pulsos_actuales − pulsos_cero) × signo × 360 / pulsos_por_vuelta
+El PID exterior de posición utiliza el error respecto a 90° y la velocidad para calcular una referencia de corriente. El PI interior compara esa referencia con la corriente aproximada medida por el ACS712 y ajusta el PWM de ENB.
+6.2 Control independiente de torque
+Al solicitar un torque objetivo τ_obj desde el menú, el sistema deja de usar el PID de posición y calcula la corriente solicitada a partir de la constante equivalente del eje de salida:
+\[
+I_{\mathrm{obj}} = \frac{|\tau_{\mathrm{obj}}|}{K_t} + I_0
+\]
+Donde:
+- K_t es la constante equivalente de torque calibrada en N·m/A.
+- I_0 es la corriente de referencia sin carga, en A.
+- El signo del torque establece el sentido de giro solicitado.
+El PI regula corriente aproximada, no mide el torque mecánico con un transductor. La lectura filtrada del ACS712 bajo PWM introduce incertidumbre.
+7. Menú serial integrado
+El menú aparece al iniciar, salvo que las gráficas hayan quedado activadas en EEPROM.
+======== CONTROL DE TORQUE - EQUIPO 8 ========
+1. Ver estado, corriente y torque
+2. Especificar torque objetivo [N*m]
+3. Torque a cero [T 0]
+4. Calcular Kt (masa, radio, corriente)
+5. Configurar Kt manualmente
+6. Configurar corriente sin carga I0
+7. Reiniciar busqueda IR y posicion 90
+8. Encender graficas Teleplot
+9. DETENER MOTOR (fallo enclavado)
+0. Mostrar este menu
+Opción	Acción	Consideración
+1	Consultar estado y variables	No cambia de modo
+2	Solicitar torque en N·m	Requiere Kt > 0 y haber llegado antes a 90°
+3	Establecer torque objetivo cero	Libera el accionamiento, no sostiene la carga
+4	Calibrar Kt con masa, radio y corriente	Guardar y registrar los datos reales
+5	Introducir Kt directamente	Usar únicamente un valor medido/calibrado
+6	Introducir corriente sin carga I0	Medirla en el montaje real
+7	Reiniciar secuencia de cero → 360° → 90°	El motor puede comenzar a moverse
+8	Activar/desactivar datos para Teleplot	Se guarda la selección en EEPROM
+9	Detención por software	Queda en estado de fallo; revisar antes de reiniciar
+0	Volver a mostrar el menú	No afecta el control
 
 
-Torque relativo (visible sin Kt)
-I_util = max(0, Corriente_A - I0)
-Torque_relativo_pct = 100 × I_util / I_BASE_TORQUE_RELATIVO_A
-En esta versión, I_BASE_TORQUE_RELATIVO_A = 1.00f: una corriente útil de 1.00 A corresponde a 100% en esta escala comparativa. El valor podría superar 100%; no es un indicador de esfuerzo seguro o capacidad máxima.
-Torque estimado en N·m (requiere calibración)
-Torque_estimado_Nm = Kt_equivalente × max(0, Corriente_A - I0)
-- Kt_equivalente: constante experimental del torque en el eje de salida, en N·m/A. Debe representar la reducción y las pérdidas del mecanismo.
-- I0: corriente de referencia sin carga, en amperios.
-El valor predeterminado de Kt es 0.0 N·m/A, por lo que Torque_estimado_Nm no aparece hasta configurar una constante positiva calibrada. No se utiliza una constante inventada para producir una gráfica aparentemente real.
-Limitación de medición: el ACS712 lee una corriente conmutada por PWM y el programa la promedia y filtra. Esta estimación puede diferir del torque real del eje y no mide picos instantáneos. Para obtener torque mecánico confiable se requiere calibración con una carga/torquímetro de referencia.
+Para elegir torque, escribir 2, Enter, luego por ejemplo 0.20, Enter. Valores negativos solicitan el sentido contrario. Probar primero sin carga suspendida para verificar qué signo corresponde a elevar el brazo.
 
-7. Comandos por puerto serial
-Desde un monitor serial a 115200 baudios:
-Comando	Acción
-T	Muestra corriente, referencia y, si hay Kt, torque estimado
-K valor	Configura Kt_equivalente en N·m/A
-I0 valor	Configura la corriente sin carga en A
-S	Detiene el programa por software
-
-
-Ejemplo de sintaxis (los números no corresponden a una calibración real del XS-451):
-K 0.12
-I0 0.10
-T
-Después de configurar una Kt positiva, Teleplot también recibirá mensajes como:
->Torque_estimado_Nm:0.09000
-Los parámetros enviados con K e I0 no se guardan en memoria permanente: se restablecen al reiniciar el Arduino. Para definirlos al compilar, modifica estas constantes en src/main.cpp:
-const float KT_EQUIVALENTE_INICIAL_NM_A = 0.0f;
-const float I0_INICIAL_A = 0.0f;
-const float I_BASE_TORQUE_RELATIVO_A = 1.00f;
-El comando S es una parada de software y no sustituye un interruptor físico de emergencia.
-8. Parámetros principales del controlador
-Parámetro	Valor de esta versión	Propósito
-VELOCIDAD_CAL_PPS	24 pulsos/s	Velocidad objetivo al buscar IR y medir la vuelta
-DT_VELOCIDAD_CAL_MS	150 ms	Actualización del regulador de velocidad de calibración
-CORRIENTE_CAL_MAX_A	1.00 A	Máximo solicitado durante calibración
-DT_POSICION_MS	40 ms	Periodo del PID de posición
-DT_CORRIENTE_MS	10 ms	Periodo nominal de actualización del PI de corriente
-I_MAX_ACERCAR_A	1.00 A	Máximo solicitado al aproximarse a 90°
-I_MAX_SOSTENER_A	1.00 A	Máximo solicitado al mantener 90°
-PWM_MAX_ACERCAR	72	Límite PWM de aproximación
-PWM_MAX_SOSTENER	95	Límite PWM de mantenimiento
-I_CORTE_A	1.30 A	Umbral de corte provisional, no certificado
-I_ALTA_SOSTENIDA_A	1.10 A	Umbral de corriente alta mantenida durante 4 s
-DT_TELEPLOT_MS	200 ms	Periodo de transmisión de gráficas
+También se admiten los comandos originales, por ejemplo T 0.20, T 0, K 0.367749, I0 0.05, CAL 0.100 0.300 0.800, P y S, en el puerto serial correcto.
+Modo torque sin límite de 15 segundos
+Esta versión no incluye el corte automático de 15 s. Una vez activado, el modo de torque continúa hasta que el usuario indique otra acción o se produzca una condición de protección. No hay protección térmica automática del motor en el código. La duración permisible del ensayo debe decidirse según la capacidad real del motor, el puente H y la disipación de calor; no dejarlo energizado sin supervisión.
+8. Calibración experimental de Kt
+Para un brazo horizontal, con la carga actuando perpendicularmente al brazo, el torque gravitacional es:
+\[
+\tau = m g r
+\]
+Y la constante equivalente estimada:
+\[
+K_t = \frac{m g r}{I_{\mathrm{carga}} - I_0}
+\]
+Registro aportado durante el desarrollo
+Dato	Valor informado
+Masa m	0.1000 kg
+Radio del brazo r	0.3000 m
+Corriente sin carga I0	0.0000 A
+Corriente con carga I_carga	0.8000 A
+Torque calculado	0.294199 N·m
+Constante Kt calculada	0.367749 N·m/A
 
 
-El lazo externo de posición calcula una referencia de corriente según el error angular y la velocidad del encoder. El lazo interno de corriente intenta seguirla mediante PWM. La proporcionalidad entre corriente y torque permite aproximar el esfuerzo, pero el sistema no entrega un torque garantizado en N·m sin una medición y calibración adecuadas.
-9. Diagnóstico rápido
-Problema	Qué revisar
-No aparecen las gráficas	Puerto COM, velocidad de 115200 baudios y que ningún otro programa ocupe el serial
-Aparece corriente, pero no torque relativo	Confirmar que se cargó el main.cpp de esta versión, que transmite >Torque_relativo_pct:
-No aparece Torque_estimado_Nm	Es normal con Kt=0; configurar una Kt equivalente calibrada
-Motor gira en sentido contrario	Cableado del motor, secuencia del puente H y sentido del encoder
-No se detecta el infrarrojo	Señal D4, nivel activo LOW, marca física y rebote del sensor
-ERROR: SOBRECORRIENTE MOTOR	Revisar corriente real, bloqueo, cableado del ACS712, límite seguro del motor y capacidad del L298N
-El peso hace caer el eje en 90°	Revisar corriente y PWM disponibles; no asumir que subir las ganancias permitirá superar el torque físico del motor
+Sustituyendo los datos:
+\[
+K_t \approx \frac{0.1000\,(9.80665)\,(0.3000)}{0.8000-0.0000}
+     = 0.367749\;\mathrm{N\cdot m/A}
+\]
+Estado de validación: estos valores fueron compartidos durante la conversación y corresponden a la salida indicada por el programa. No constituyen por sí solos una medición verificada en laboratorio. Se debe confirmar que I0 = 0 A realmente fue medido, que el brazo estuvo horizontal, que la carga se mantuvo estable, que la corriente se obtuvo del mismo sensor/circuito y que no se superaron los límites del hardware. Para mayor confianza, repetir la medición con varias masas y comparar resultados.
+
+Si los valores se confirman, ingresar desde el menú la Kt obtenida mediante la opción 5. La calibración introducida por comandos puede almacenarse en EEPROM. Para cumplir la entrega académica, también deben anotarse los datos validados y la constante final en el código fuente y en este README.
+Ejemplo de referencia de corriente
+Con Kt = 0.367749 N·m/A e I0 = 0 A:
+Torque solicitado	Corriente objetivo teórica
+0.05 N·m	0.136 A
+0.10 N·m	0.272 A
+0.20 N·m	0.544 A
+0.2942 N·m	≈ 0.800 A
 
 
-10. Seguridad y limitaciones
-- 1.00 A de referencia y 1.30 A de corte son valores experimentales, no capacidades certificadas del motorreductor XS-451, del L298N ni del cableado.
-- Utiliza una fuente con límite de corriente, protección contra sobretemperatura y un corte físico accesible.
-- El corte programado depende de lecturas filtradas y no garantiza protección frente a picos de corriente o sobrecalentamiento.
-- El motor no puede sostener una carga superior a su torque disponible: en ese caso hacen falta una reducción distinta, contrapeso, freno mecánico o accionamiento de mayor capacidad.
-- No sostengas ni detengas el eje con la mano y no coloques una carga que pueda caer libremente ante una pérdida de energía.
-Resumen: control de posición a 90°, calibración automática de 0° a 360°, regulación de corriente y visualización de corriente, torque relativo y, tras calibrar Kt, torque estimado en Teleplot.
+Las cifras son cálculos, no garantías de que el motor entregue físicamente esos torques.
+9. Gráficas en Teleplot
+El Arduino envía los datos cada 200 ms, pero únicamente mientras el modo de gráficas esté activado con la opción 8.
+Serie	Contenido
+Corriente_A	Magnitud aproximada y filtrada de corriente del ACS712
+Torque_relativo_pct	Indicador de corriente útil relativa a 1 A, no porcentaje del torque nominal
+Torque_objetivo_Nm	Referencia de torque calculada/solicitada, si Kt es válida
+Torque_estimado_Nm	Estimación a partir de Kt y corriente medida, si Kt es válida
+
+
+Formato emitido (ejemplo ilustrativo, no captura real):
+>Corriente_A:0.544
+>Torque_relativo_pct:54.4
+>Torque_objetivo_Nm:0.20000
+>Torque_estimado_Nm:0.20008
+Para ver las gráficas:
+1. Conectar el Arduino al puerto serial correspondiente, a 115200 baudios.
+2. Llegar a la opción 8 del menú y activar las gráficas. El estado queda guardado en EEPROM.
+3. Cerrar el monitor serial de PlatformIO antes de conectar Teleplot al mismo COM.
+4. En Teleplot, crear una fuente Serial sobre ese COM a 115200 baudios y agregar las series disponibles al gráfico.
+5. Para enviar comandos desde un cliente serial que lo permita, usar M para regresar al menú; esto desactiva temporalmente las gráficas, que se reactivan con 8.
+Nota: el Arduino UNO puede reiniciarse al abrir el puerto serial. Si se cambia entre PlatformIO y Teleplot, la secuencia automática puede volver a comenzar; mantener despejado el recorrido. No conectar ambos programas simultáneamente al mismo puerto. Si Teleplot no muestra las curvas en N·m, comprobar Kt > 0, el estado de la opción 8 y que las series estén agregadas al panel.
+
+Evidencias experimentales pendientes
+Guardar capturas reales del ensayo, preferentemente en evidencias/:
+- evidencias/01_calibracion_Kt.png — medición y cálculo de la constante.
+- evidencias/02_torque_objetivo_vs_estimado.png — dos curvas durante un escalón de referencia.
+- evidencias/03_variacion_carga.png — respuesta del controlador frente a una carga controlada.
+Las capturas no se incluyen porque todavía no se han proporcionado mediciones ni imágenes experimentales del equipo. Sustituir esta sección por los resultados, condiciones y observaciones reales del banco.
+10. Protecciones y límites actuales del código
+Parámetro	Configuración de ensayo
+Referencia máxima modo torque directo	1.00 A
+Corriente máxima solicitada en control de posición	1.00 A
+Umbral de corte de corriente	1.30 A, con 4 lecturas consecutivas
+Alerta preventiva (corriente filtrada)	1.12 A
+Alerta preventiva (corriente sin filtrar)	1.20 A
+Corriente alta sostenida	1.10 A durante 4 s
+Rango angular supervisado en modo torque	−30° a 210° respecto al segundo cero
+Corte por velocidad del encoder en modo torque	Umbral de 90 pulsos/s según lógica programada
+Corte por tiempo en modo torque	No disponible en esta versión
+
+
+Todos los límites eléctricos indicados son provisionales y no certificados. La corriente promediada por software no sustituye una protección eléctrica externa contra picos. El corte por velocidad/recorrido es una supervisión por encoder y no un tope mecánico físico.
+Precauciones obligatorias en el banco
+- No suspender una masa sin un apoyo físico capaz de evitar su caída. T 0, S, un error, un reinicio o la desconexión de alimentación pueden liberar el eje.
+- No frenar el eje con la mano ni acercar dedos a los elementos móviles; usar un brazo y una carga controlados, con resguardo.
+- Utilizar una fuente con límite de corriente, fusible/corte físico accesible y observar temperatura del motor y del L298N.
+- El programa no verifica la temperatura del motor; sin límite temporal, el sistema podría sobrecalentarse durante una sujeción prolongada.
+- Si el torque requerido excede la capacidad del conjunto motorreductor/puente, hay que reducir carga o mejorar el actuador/transmisión, no elevar arbitrariamente la corriente.
+11. Resolución de problemas
+Síntoma	Revisión sugerida
+PowerShell indica que T no existe	Enviar la orden dentro del monitor serial o la consola serial de Teleplot, no en PowerShell.
+No puedes escribir en PlatformIO Monitor	Dar foco a la terminal, verificar puerto y agregar send_on_enter / monitor_echo.
+No aparece ninguna curva	Activar opción 8, seleccionar COM correcto, configurar 115200 y agregar series.
+Solo aparece torque relativo	Verificar calibración Kt > 0; las curvas en N·m se omiten cuando Kt = 0.
+Torque directo no arranca	Debe completarse primero la secuencia a 90° y existir Kt válida.
+Carga baja al seleccionar un torque	Modo torque no controla posición; verificar sentido del motor, magnitud de referencia, fuerza disponible y apoyo de carga.
+ERROR: SOBRECORRIENTE MOTOR	No elevar límites sin validar corriente nominal, conexión del ACS712 y lectura real.
+El motor se detiene por velocidad/ángulo	Se activó una protección; revisar datos y mecánica antes de reiniciar.
