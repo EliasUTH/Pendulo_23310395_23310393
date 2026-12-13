@@ -3,95 +3,123 @@
 #include <stdlib.h>
 #include <string.h>
 
-const byte PIN_IN3 = 9;   // PWM en IN3, ENB con jumper
+const byte PIN_IN3 = 9;
 const byte PIN_IN4 = 8;
+const byte PIN_ENB = 10;
 const byte ENC_A = 2;
 const byte ENC_B = 3;
 const byte PIN_IR = 4;
 const byte PIN_ACS = A0;
 const byte IR_ACTIVO = LOW;
 
-// Busqueda y medicion de una vuelta, sin cambiar el sentido.
-const int PWM_BUSQUEDA = 55;
-const int PWM_VUELTA = 55;
+// --- CALIBRACION ADAPTATIVA: velocidad exterior -> referencia de corriente ---
+// Durante las DOS etapas con infrarrojo, la velocidad medida por encoder
+// ajusta la corriente solicitada: al perder velocidad por carga SUBE I_ref;
+// si el eje se aligera / acelera, BAJA I_ref.
+// PI de corriente (10 ms) convierte I_ref en PWM del ENB.
+// Esta corriente es una estimacion bajo PWM, NO control de torque certificado.
+const float VELOCIDAD_CAL_PPS = 24.0f;
+const unsigned long DT_VELOCIDAD_CAL_MS = 150UL;
+const float ALFA_VELOCIDAD_CAL = 0.40f;
+const float GANANCIA_CORRIENTE_POR_ERROR_PPS = 0.0040f; // A/(pulso/s)/ciclo
+const float CORRIENTE_CAL_INICIAL_A = 0.30f;
+const float CORRIENTE_CAL_MIN_A = 0.20f;
+const float CORRIENTE_CAL_MAX_A = 1.00f; // SOLO ENSAYO: requiere validacion
+const float PASO_I_CAL_MAX_SUBIR = 0.08f;  // A por 150 ms
+const float PASO_I_CAL_MAX_BAJAR = 0.12f; // A por 150 ms
+const int PWM_CAL_MAX = 95;  // techo; el PI decide PWM real segun corriente
+const int PWM_CAL_MIN_CONTINUO = 28;
+// Techo preventivo de PWM: baja con corriente alta y se recupera lentamente.
+// Evita los ciclos apagar 300 ms -> arrancar -> repetir durante la subida.
+const int PWM_CAL_REDUCCION_PREVENTIVA = 8;
+const int PWM_CAL_RECUPERACION_PASO = 1;
+const int PWM_RAMPA_INICIAL = 18;
+const int PWM_RAMPA_PASO = 4;
+const unsigned long PWM_RAMPA_INTERVALO_MS = 15UL;
 const unsigned long PAUSA_CERO_MS = 2000UL;
 const unsigned long PAUSA_SEGUNDO_IR_MS = 500UL;
 const unsigned long REBOTE_IR_MS = 12UL;
 
-// Aproximacion lenta (prioridad: evitar pasarse).
-const float KP_ACERCAR = 1.55f;
-const float KI_ACERCAR = 0.12f;
-const float KD_ACERCAR = 0.38f;
-const int PWM_MIN_ACERCAR = 42;
-const int PWM_MAX_ACERCAR = 72;
-const int PWM_MEDIO_ACERCAR = 58;
-const int PWM_CERCA_ACERCAR = 48;
-const unsigned long PULSO_CICLO_MS = 220UL;
-const unsigned long PULSO_ON_MS = 70UL;
-
-// Mantenimiento: mas firme que la aproximacion.
-// Estos limites son de prueba, NO representan corriente segura.
-const float KP_SOSTENER = 3.3f;
-const float KI_SOSTENER = 0.65f;
-const float KD_SOSTENER = 0.42f;
-const int PWM_MIN_SOSTENER = 46;
-const int PWM_MAX_SOSTENER = 95;
-const float PWM_APOYO_SOSTENER = 28.0f;
-
-const float OBJETIVO_GRADOS = 90.0f;
+const float ANGULO_OBJETIVO = 90.0f;
 const float TOLERANCIA_LLEGADA = 1.5f;
-const float TOLERANCIA_REACCIONAR = 1.8f;
 const float TOLERANCIA_REPOSO = 0.7f;
-const float VELOCIDAD_ESTABLE = 8.0f; // grados/s
+const float VELOCIDAD_ESTABLE = 8.0f;          // grados/s
 const float ALFA_VELOCIDAD = 0.35f;
-const float INTEGRAL_MAX = 35.0f;
+const float ANGULO_MIN_SEGURIDAD = -30.0f;
+const float ANGULO_MAX_SEGURIDAD = 210.0f;
 
-const unsigned long DT_PID_MS = 40UL;
+// --- PID exterior: entrega una referencia de CORRIENTE [A] ---
+// Las ganancias se expresan en A/grado, A/(grado*s) y A/(grado/s).
+// Acercar: menor exigencia, reduce corriente cerca de 90.
+const float KP_POS_ACERCAR = 0.018f;
+const float KI_POS_ACERCAR = 0.008f;
+const float KD_POS_ACERCAR = 0.0035f;
+// Sostener: un poco mas firme frente a perturbaciones.
+const float KP_POS_SOSTENER = 0.065f;
+const float KI_POS_SOSTENER = 0.080f;
+const float KD_POS_SOSTENER = 0.0050f;
+const float LIMITE_INTEGRAL_POS = 4.0f;       // grados*s
+
+// --- PI interior: error de corriente [A] -> PWM (0..255) ---
+// Se reutiliza durante calibracion y durante el control a 90 grados.
+const float KP_CORRIENTE = 90.0f;             // PWM/A
+const float KI_CORRIENTE = 135.0f;            // PWM/(A*s)
+const float PWM_FF_BASE = 15.0f;              // ayuda inicial; ajustar en banco
+const float PWM_FF_POR_AMP = 100.0f;
+const float LIMITE_INTEGRAL_PWM = 55.0f;
+const int PWM_MIN_CONTROL = 28;
+const int PWM_MAX_ACERCAR = 72;
+const int PWM_MAX_SOSTENER = 95;
+
+// --- Limitadores de corriente para ENSAYO INICIAL (NO especificaciones) ---
+// Verificar corrientes nominal, de bloqueo y de carga del motor y puente.
+// Estos limites pueden impedir que el motor arranque bajo friccion/carga.
+// PERFIL DE ENSAYO para consumo observado cercano a 1 A.
+// VALORES NO VALIDADOS: solo usar con fuente limitada, proteccion fisica,
+// corriente nominal del motor verificada y supervisando temperatura.
+// Se conservara corte por sobrecorriente: NUNCA eliminar esta proteccion.
+const float I_MAX_ACERCAR_A = 1.00f;
+const float I_MAX_SOSTENER_A = 1.00f;
+const float I_CORTE_A = 1.30f;               // umbral de prueba NO certificado
+const byte MUESTRAS_CORTE = 4;                // ~40ms de corriente excesiva
+// Reduccion PREVENTIVA (NO reemplaza el corte anterior):
+// En calibracion recorta PWM gradualmente sin pausas largas; en PID de 90
+// permanece la pausa protectora y el limite de reintentos anterior.
+const float I_PREVENTIVA_A = 1.12f;
+const float I_PREVENTIVA_RAW_A = 1.20f;
+const unsigned long PAUSA_POR_CORRIENTE_MS = 300UL;
+const byte MAX_REDUCCIONES_CORRIENTE = 4;
+const unsigned long VENTANA_REDUCCIONES_MS = 12000UL;
+const float I_MIN_ACTIVACION_A = 0.040f;
+
+// --- Adquisicion ACS712-05B ---
+const float ACS_V_POR_A = 0.185f;
+const float ADC_REF_V = 5.0f;
+const float ALFA_CORRIENTE = 0.35f;
+const byte MUESTRAS_ADC = 24;                // promedia fases distintas del PWM
+const unsigned long DT_CORRIENTE_MS = 10UL;
+const unsigned long DT_POSICION_MS = 40UL;
+const unsigned long DT_TELEPLOT_MS = 200UL;
+
 const unsigned long PAUSA_INVERSION_MS = 70UL;
-const unsigned long TIMEOUT_BUSQUEDA_MS = 30000UL;
-const unsigned long TIMEOUT_VUELTA_MS = 30000UL;
+const unsigned long TIMEOUT_BUSQUEDA_MS = 120000UL;
+const unsigned long TIMEOUT_VUELTA_MS = 120000UL;
 const unsigned long TIMEOUT_LLEGADA_MS = 40000UL;
 const unsigned long TIMEOUT_ENCODER_MS = 2500UL;
 const long MIN_PULSOS_VUELTA = 180;
 const long MAX_PULSOS_VUELTA = 1200;
 const long MAX_PULSOS_BUSQUEDA = 1200;
-const float ANGULO_MIN_SEGURIDAD = -30.0f;
-const float ANGULO_MAX_SEGURIDAD = 210.0f;
 
-// ACS712-05B: 185 mV/A, con referencia ADC nominal de 5 V.
-const float SENSIBILIDAD_ACS = 0.185f;
-const float VREF_ADC = 5.0f;
-const float ALFA_CORRIENTE = 0.20f;
-
-// =======================================================
-// CONSTANTE DE TORQUE (CALIBRACION OBLIGATORIA)
-// =======================================================
-// Unidad: N*m/A, torque del EJE DE SALIDA por amperio.
-// No existe un valor confiable identificado para el XS-451.
-// 0.0 = NO CALIBRADO: nunca se inventa un torque.
-// Puedes cambiarlo aqui o enviar, por ejemplo, K 0.12
-// SOLO cuando hayas medido tu Kt equivalente real.
+// Kt equivalente del eje de salida; 0 = SIN CALIBRAR.
+// Calibrar experimentalmente si se desea mostrar torque estimado [N*m].
+// Tambien puede introducirse por serial: K 0.12 (SOLO EJEMPLO).
 const float KT_EQUIVALENTE_INICIAL_NM_A = 0.0f;
-
-// Corriente medida en vacio con el mismo montaje, en A.
-// Debe obtenerse experimentalmente; no es el offset ADC.
-// Opcional: comando I0 0.15 (ejemplo, NO valor real).
-const float I_SIN_CARGA_INICIAL_A = 0.0f;
-
-// Estos valores son variables para poder ajustarlos por Serial
-// sin detener el ciclo ni agregar otra grafica a Teleplot.
+const float I0_INICIAL_A = 0.0f; // corriente sin carga; medir. Comando I0 0.10
+// Base para indicador relativo: 1 A = 100% en la grafica relativa.
+// No representa el torque nominal/maximo del motor ni un limite seguro.
+const float I_BASE_TORQUE_RELATIVO_A = 1.00f;
 float ktEquivalenteNmA = KT_EQUIVALENTE_INICIAL_NM_A;
-float corrienteSinCargaA = I_SIN_CARGA_INICIAL_A;
-float corrienteTorqueA = 0.0f;
-float torqueEstimadoNm = NAN;
-
-const unsigned long DT_CORRIENTE_MS = 100UL;
-const unsigned long DT_TELEPLOT_MS = 200UL;
-// 0 = proteccion software DESACTIVADA porque no conocemos
-// la corriente nominal/de bloqueo del motor ni la del puente.
-// Solo definir tras medir y verificar los limites del hardware.
-const float LIMITE_CORRIENTE_A = 0.0f;
-const unsigned long TIEMPO_SOBRECORRIENTE_MS = 250UL;
+float corrienteSinCargaA = I0_INICIAL_A;
 
 enum Estado {
   BUSCAR_CERO,
@@ -105,76 +133,214 @@ enum Estado {
 Estado estado = BUSCAR_CERO;
 
 volatile long pulsosRaw = 0;
-long encoderInicio = 0, encoderVigilancia = 0, encoderPIDAnterior = 0;
-long primerCero = 0, segundoCero = 0, pulsosPorVuelta = 0;
+long encoderInicio = 0;
+long encoderVigilancia = 0;
+long encoderPosAnterior = 0;
+long primerCero = 0;
+long segundoCero = 0;
+long pulsosPorVuelta = 0;
 int signoAvance = 0;
 
-bool irAnteriorRaw = false, irEstable = false;
+bool irRawAnterior = false;
+bool irEstable = false;
 unsigned long cambioIR = 0;
 
 int pwmActual = 0;
-int ultimoSentido = 0, sentidoPendiente = 0;
+int ultimoSentido = 0;
+int inversionPendiente = 0;
 unsigned long inicioInversion = 0;
+unsigned long inicioAccionamiento = 0;
+unsigned long ultimoAumentoPWM = 0;
+extern float corrienteMotorAbsA; // definida mas adelante, lectura ACS712
+// Regulacion adaptativa para las DOS etapas de calibracion.
+float referenciaCalA = CORRIENTE_CAL_INICIAL_A;
+int techoPwmCal = PWM_CAL_MAX;
+long encoderAnteriorCal = 0;
+unsigned long ultimoCalVel = 0;
+float velocidadCalFiltrada = 0.0f;
+unsigned long ultimoReporteCal = 0;
+unsigned long ultimaReduccionCorriente = 0;
+unsigned long inicioVentanaReducciones = 0;
+byte reduccionesEnVentana = 0;
 
-float offsetACS = 512.0f, corrienteRaw = 0.0f, corrienteFiltrada = 0.0f;
-float velocidadFiltrada = 0.0f, integralPID = 0.0f, anguloActual = 0.0f;
-bool corrigiendo = true;
-unsigned long inicioPulsos = 0;
+float offsetACS = 512.0f;
+float corrienteMotorRawA = 0.0f;       // lectura promedio con signo
+float corrienteMotorFiltradaA = 0.0f; // filtro EMA con signo
+float corrienteMotorAbsA = 0.0f;      // magnitud para el PI
+float anguloActual = 0.0f;
+float velocidadFiltrada = 0.0f;
+float integralPos = 0.0f;
+float integralCorriente = 0.0f;
+float referenciaCorrienteA = 0.0f;
+float torqueEstimadoNm = NAN;
+float torqueReferenciaNm = NAN;
+int sentidoSolicitado = 0;
+byte conteoSobreCorriente = 0;
 
-unsigned long inicioEstado = 0, ultimoMovimiento = 0, ultimoPID = 0;
-unsigned long ultimaCorriente = 0, ultimoTeleplot = 0;
-unsigned long inicioSobreCorriente = 0;
+unsigned long inicioEstado = 0;
+unsigned long ultimoMovimiento = 0;
+unsigned long ultimoPosicion = 0;
+unsigned long ultimaCorriente = 0;
+unsigned long ultimoTeleplot = 0;
+unsigned long inicioAltaCorriente = 0;
+// Corte por sobrecarga sostenida. NO reemplaza un termostato del motor.
+const float I_ALTA_SOSTENIDA_A = 1.10f;
+const unsigned long TIEMPO_ALTA_CORRIENTE_MS = 4000UL;
 
-// =======================================================
-// MOTOR: ENB con jumper. Ambas entradas LOW = freno dinamico
-// cuando el L298N esta habilitado; NO es retencion ilimitada.
-// =======================================================
-void frenarMotor() {
-  analogWrite(PIN_IN3, 0);
-  digitalWrite(PIN_IN4, LOW);
+// ------------------------------------------------------------------------
+// MOTOR. PWM por ENB. Al detener: puente deshabilitado (coast).
+// IMPORTANTE: el puente NO aplica torque infinito con el motor parado.
+// ------------------------------------------------------------------------
+void motorOFF() {
+  analogWrite(PIN_ENB, 0);
   pwmActual = 0;
 }
 
 void detenerTotal() {
-  frenarMotor();
+  motorOFF();
+  digitalWrite(PIN_IN3, LOW);
+  digitalWrite(PIN_IN4, LOW);
   ultimoSentido = 0;
-  sentidoPendiente = 0;
+  inversionPendiente = 0;
+  referenciaCorrienteA = 0.0f;
+  sentidoSolicitado = 0;
+  integralCorriente = 0.0f;
 }
 
-void moverMotor(int sentido, int pwm) {
-  if (sentido == 0 || pwm <= 0) {
-    frenarMotor();
+void aplicarPWM(int sentido, int pwm) {
+  pwm = constrain(pwm, 0, 255);
+  if (sentido == 0 || pwm == 0) {
+    motorOFF();
     return;
   }
 
-  pwm = constrain(pwm, 0, 255);
-  unsigned long ahora = millis();
-
-  // Pausa sin accionamiento al invertir direccion fisica.
+  const unsigned long ahora = millis();
   if (ultimoSentido != 0 && sentido != ultimoSentido) {
-    if (sentidoPendiente != sentido) {
-      sentidoPendiente = sentido;
+    if (inversionPendiente != sentido) {
+      inversionPendiente = sentido;
       inicioInversion = ahora;
+      motorOFF();
+      return;
     }
-    frenarMotor();
-    if (ahora - inicioInversion < PAUSA_INVERSION_MS) return;
+    if (ahora - inicioInversion < PAUSA_INVERSION_MS) {
+      motorOFF();
+      return;
+    }
   }
 
-  sentidoPendiente = 0;
-  ultimoSentido = sentido;
-  if (sentido > 0) {
-    digitalWrite(PIN_IN4, LOW);
-    analogWrite(PIN_IN3, pwm);
-  } else {
-    digitalWrite(PIN_IN4, HIGH);
-    analogWrite(PIN_IN3, 255 - pwm);
+  // Arranque progresivo. Una solicitud de menos PWM se aplica DE INMEDIATO
+  // por seguridad; una solicitud de mayor PWM sube gradualmente.
+  const int pwmAnterior = pwmActual;
+  const bool arranque = (pwmAnterior == 0 || ultimoSentido != sentido);
+  if (arranque) {
+    if (pwm > PWM_RAMPA_INICIAL) pwm = PWM_RAMPA_INICIAL;
+    ultimoAumentoPWM = ahora;
+  } else if (pwm > pwmAnterior) {
+    if (ahora - ultimoAumentoPWM < PWM_RAMPA_INTERVALO_MS) {
+      pwm = pwmAnterior;
+    } else {
+      if (pwm > pwmAnterior + PWM_RAMPA_PASO)
+        pwm = pwmAnterior + PWM_RAMPA_PASO;
+      ultimoAumentoPWM = ahora;
+    }
   }
+
+  if (pwm == pwmAnterior && sentido == ultimoSentido) return;
+
+  // Deshabilitar ENB al cambiar el sentido; evita transitorios de puente.
+  analogWrite(PIN_ENB, 0);
+  if (sentido > 0) {
+    digitalWrite(PIN_IN3, HIGH);
+    digitalWrite(PIN_IN4, LOW);
+  } else {
+    digitalWrite(PIN_IN3, LOW);
+    digitalWrite(PIN_IN4, HIGH);
+  }
+  analogWrite(PIN_ENB, pwm);
+  if (arranque) inicioAccionamiento = ahora;
   pwmActual = pwm;
+  ultimoSentido = sentido;
+  inversionPendiente = 0;
+}
+
+long leerEncoder(); // declaracion adelantada para el regulador de velocidad
+
+// Reinicio al buscar cero y al medir la vuelta: no arrastrar integrales.
+void iniciarVelocidadCal() {
+  referenciaCalA = CORRIENTE_CAL_INICIAL_A;
+  referenciaCorrienteA = referenciaCalA;
+  sentidoSolicitado = 1;
+  integralCorriente = 0.0f;
+  techoPwmCal = PWM_CAL_MAX;
+  encoderAnteriorCal = leerEncoder();
+  ultimoCalVel = millis();
+  ultimoReporteCal = millis();
+  velocidadCalFiltrada = 0.0f;
+}
+
+bool etapaCalibracion() {
+  return estado == BUSCAR_CERO || estado == MEDIR_VUELTA;
+}
+
+bool pausaPorCorrienteActiva() {
+  return ultimaReduccionCorriente != 0 &&
+         millis() - ultimaReduccionCorriente < PAUSA_POR_CORRIENTE_MS;
+}
+
+// Lazo EXTERIOR DE VELOCIDAD (150ms): ajusta la corriente objetivo [A].
+// El PI INTERIOR de corriente se ejecuta por separado cada 10ms.
+// Al subir y reducirse las pulsaciones/s, demanda progresivamente mas
+// corriente; al bajar y acelerarse, demanda menos.
+void moverCalibracionLenta() {
+  const unsigned long ahora = millis();
+  const unsigned long dtMs = ahora - ultimoCalVel;
+  if (dtMs >= DT_VELOCIDAD_CAL_MS) {
+    const long actual = leerEncoder();
+    const float pps = (float)labs(actual - encoderAnteriorCal) *
+                      1000.0f / (float)dtMs;
+    encoderAnteriorCal = actual;
+    ultimoCalVel = ahora;
+    velocidadCalFiltrada = ALFA_VELOCIDAD_CAL * pps +
+                            (1.0f - ALFA_VELOCIDAD_CAL) * velocidadCalFiltrada;
+    const float errorPps = VELOCIDAD_CAL_PPS - velocidadCalFiltrada;
+    float cambioI = GANANCIA_CORRIENTE_POR_ERROR_PPS * errorPps;
+    cambioI = constrain(cambioI, -PASO_I_CAL_MAX_BAJAR,
+                                PASO_I_CAL_MAX_SUBIR);
+
+    // Si esta cerca del umbral preventivo no incrementar la exigencia.
+    if (corrienteMotorAbsA >= I_PREVENTIVA_A * 0.95f && cambioI > 0.0f)
+      cambioI = 0.0f;
+    referenciaCalA = constrain(referenciaCalA + cambioI,
+                              CORRIENTE_CAL_MIN_A, CORRIENTE_CAL_MAX_A);
+
+    // Recuperar muy poco a poco el techo despues de una sobrecorriente.
+    // No superar el techo declarado ni aumentar si la corriente sigue alta.
+    if (corrienteMotorAbsA < I_PREVENTIVA_A * 0.85f &&
+        techoPwmCal < PWM_CAL_MAX)
+      techoPwmCal = min(PWM_CAL_MAX,
+                       techoPwmCal + PWM_CAL_RECUPERACION_PASO);
+  }
+
+  referenciaCorrienteA = referenciaCalA;
+  sentidoSolicitado = 1;
+  if (ahora - ultimoReporteCal >= 1000UL) {
+    ultimoReporteCal = ahora;
+    Serial.print(F("CAL_PPS: "));
+    Serial.print(velocidadCalFiltrada, 1);
+    Serial.print(F("  I_OBJ_A: "));
+    Serial.print(referenciaCalA, 2);
+    Serial.print(F("  I_MED_A: "));
+    Serial.print(corrienteMotorAbsA, 2);
+    Serial.print(F("  PWM: "));
+    Serial.print(pwmActual);
+    Serial.print(F("  PWM_TECHO: "));
+    Serial.println(techoPwmCal);
+  }
 }
 
 void contarEncoder() {
-  if (digitalRead(ENC_B) == HIGH) pulsosRaw--;
-  else pulsosRaw++;
+  if (digitalRead(ENC_B) == HIGH) --pulsosRaw;
+  else ++pulsosRaw;
 }
 
 long leerEncoder() {
@@ -192,70 +358,19 @@ void vigilarEncoder() {
   }
 }
 
-// Evento solo al entrar a una marca IR estable.
-// Si arranca sobre el IR, primero tendra que salir y volver.
 bool nuevaMarcaIR() {
   unsigned long ahora = millis();
   bool lectura = (digitalRead(PIN_IR) == IR_ACTIVO);
-  if (lectura != irAnteriorRaw) {
-    irAnteriorRaw = lectura;
+  if (lectura != irRawAnterior) {
+    irRawAnterior = lectura;
     cambioIR = ahora;
   }
-  if (ahora - cambioIR >= REBOTE_IR_MS && lectura != irEstable) {
+  if ((ahora - cambioIR >= REBOTE_IR_MS) &&
+      lectura != irEstable) {
     irEstable = lectura;
     if (irEstable) return true;
   }
   return false;
-}
-
-// =======================================================
-// ACS712: offset en reposo, promedio y filtro exponencial.
-// Mide corriente de entrada al L298N si esta en su fuente.
-// =======================================================
-void calibrarACS712() {
-  detenerTotal();
-  delay(350);
-  unsigned long suma = 0;
-  for (int i = 0; i < 350; ++i) {
-    suma += analogRead(PIN_ACS);
-    delay(2);
-  }
-  offsetACS = suma / 350.0f;
-  corrienteRaw = 0.0f;
-  corrienteFiltrada = 0.0f;
-}
-
-void actualizarCorriente() {
-  unsigned long ahora = millis();
-  if (ahora - ultimaCorriente < DT_CORRIENTE_MS) return;
-  ultimaCorriente = ahora;
-  unsigned long suma = 0;
-  for (byte i = 0; i < 64; ++i) suma += analogRead(PIN_ACS);
-  float adc = suma / 64.0f;
-  corrienteRaw = ((adc - offsetACS) * VREF_ADC / 1023.0f) /
-                 SENSIBILIDAD_ACS;
-  corrienteFiltrada = ALFA_CORRIENTE * corrienteRaw +
-                      (1.0f - ALFA_CORRIENTE) * corrienteFiltrada;
-
-  // Utilizacion real de Kt para estimar el torque equivalente:
-  //     tau = Kt_equiv * max(0, |I_fuente| - I_sin_carga)
-  // Advertencia: solo orientativo si el ACS712 esta en VS del
-  // L298N, y NO representa torque real durante el frenado PWM.
-  corrienteTorqueA = fabs(corrienteFiltrada) - corrienteSinCargaA;
-  if (corrienteTorqueA < 0.0f) corrienteTorqueA = 0.0f;
-  if (ktEquivalenteNmA > 0.0f && pwmActual > 0) {
-    torqueEstimadoNm = ktEquivalenteNmA * corrienteTorqueA;
-  } else {
-    torqueEstimadoNm = NAN;
-  }
-}
-
-void enviarTeleplot() {
-  unsigned long ahora = millis();
-  if (ahora - ultimoTeleplot < DT_TELEPLOT_MS) return;
-  ultimoTeleplot = ahora;
-  Serial.print(F(">Corriente_A:"));
-  Serial.println(corrienteFiltrada, 3);
 }
 
 void fallar(const __FlashStringHelper *mensaje) {
@@ -265,111 +380,391 @@ void fallar(const __FlashStringHelper *mensaje) {
   Serial.println(mensaje);
 }
 
-// =======================================================
-// COMANDOS OPCIONALES (NO SON NECESARIOS PARA ARRANCAR)
-//  S            parada por software
-//  K 0.12       fijar Kt equivalente en N*m/A (ejemplo)
-//  I0 0.15      corriente sin carga en amperios (ejemplo)
-//  T            imprimir una sola lectura de torque
-// Solo Corriente_A se envia a Teleplot como serie grafica.
-// =======================================================
-char lineaSerial[28];
-byte largoLinea = 0;
-unsigned long ultimoCaracterSerial = 0;
-
-void procesarComando(char *linea) {
-  while (*linea == ' ' || *linea == '\t') ++linea;
-  size_t n = strlen(linea);
-  while (n > 0 && (linea[n - 1] == ' ' ||
-                   linea[n - 1] == '\t')) linea[--n] = '\0';
-
-  if ((linea[0] == 'S' || linea[0] == 's') && linea[1] == '\0') {
-    fallar(F("PARADA POR USUARIO"));
-    return;
+// ------------------------------------------------------------------------
+// SENSOR DE CORRIENTE. Sensor instalado EN SERIE CON UN CABLE DEL MOTOR.
+// Se mide magnitud de corriente de armadura APROXIMADA y promediada,
+// no su valor instantaneo. El filtrado incluye efecto de PWM/freno.
+// ------------------------------------------------------------------------
+void calibrarACS712() {
+  detenerTotal();
+  delay(500);
+  unsigned long suma = 0;
+  const int N = 400;
+  for (int i = 0; i < N; ++i) {
+    suma += analogRead(PIN_ACS);
+    delay(2);
   }
-
-  if ((linea[0] == 'T' || linea[0] == 't') && linea[1] == '\0') {
-    Serial.print(F("CORRIENTE_FUENTE_A: "));
-    Serial.println(corrienteFiltrada, 3);
-    if (ktEquivalenteNmA > 0.0f && isfinite(torqueEstimadoNm)) {
-      Serial.print(F("TORQUE_EQUIVALENTE_ESTIMADO_Nm: "));
-      Serial.println(torqueEstimadoNm, 5);
-    } else {
-      Serial.println(F("TORQUE: SIN CALIBRAR Kt O SIN PWM"));
-    }
-    return;
-  }
-
-  bool comandoKt = (linea[0] == 'K' || linea[0] == 'k') &&
-                   (linea[1] == ' ' || linea[1] == '=');
-  bool comandoI0 = (linea[0] == 'I' || linea[0] == 'i') &&
-                   linea[1] == '0' &&
-                   (linea[2] == ' ' || linea[2] == '=');
-
-  if (comandoKt || comandoI0) {
-    char *numero = linea + (comandoKt ? 2 : 3);
-    while (*numero == ' ' || *numero == '=') ++numero;
-    char *fin = numero;
-    double valor = strtod(numero, &fin);
-    while (*fin == ' ') ++fin;
-    if (fin == numero || *fin != '\0' || !isfinite(valor) ||
-        valor < 0.0 || valor > (comandoKt ? 1000.0 : 5.0)) {
-      Serial.println(F("PARAMETRO INVALIDO"));
-      return;
-    }
-    if (comandoKt) {
-      ktEquivalenteNmA = (float)valor;
-      Serial.print(F("Kt_equivalente_Nm_A = "));
-      Serial.println(ktEquivalenteNmA, 6);
-    } else {
-      corrienteSinCargaA = (float)valor;
-      Serial.print(F("I_sin_carga_A = "));
-      Serial.println(corrienteSinCargaA, 3);
-    }
-  }
+  offsetACS = (float)suma / N;
+  corrienteMotorRawA = 0.0f;
+  corrienteMotorFiltradaA = 0.0f;
+  corrienteMotorAbsA = 0.0f;
 }
 
-void revisarParadaSerial() {
-  while (Serial.available() > 0) {
-    char c = Serial.read();
-    if (c == '\r' || c == '\n') {
-      if (largoLinea > 0) {
-        lineaSerial[largoLinea] = '\0';
-        procesarComando(lineaSerial);
-        largoLinea = 0;
-      }
-    } else if (largoLinea < sizeof(lineaSerial) - 1) {
-      lineaSerial[largoLinea++] = c;
-      ultimoCaracterSerial = millis();
-    } else {
-      largoLinea = 0;
-    }
+// La proteccion no se elimina: reporta por que y donde hizo el corte.
+void diagnosticarCorte(float adcPromedio) {
+  Serial.print(F("CORTE_ETAPA: "));
+  switch (estado) {
+    case BUSCAR_CERO: Serial.println(F("BUSCAR PRIMER IR")); break;
+    case PAUSA_PRIMER_IR: Serial.println(F("PAUSA PRIMER IR")); break;
+    case MEDIR_VUELTA: Serial.println(F("MEDIR 360")); break;
+    case PAUSA_SEGUNDO_IR: Serial.println(F("PAUSA SEGUNDO IR")); break;
+    case ACERCAR_90: Serial.println(F("ACERCAR 90")); break;
+    case SOSTENER_90: Serial.println(F("SOSTENER 90")); break;
+    case FALLO: Serial.println(F("FALLO")); break;
   }
-  // Para terminales que no envian salto de linea.
-  if (largoLinea > 0 && millis() - ultimoCaracterSerial > 180UL) {
-    lineaSerial[largoLinea] = '\0';
-    procesarComando(lineaSerial);
-    largoLinea = 0;
-  }
+  Serial.print(F("CORTE_I_RAW_A: "));
+  Serial.println(corrienteMotorRawA, 3);
+  Serial.print(F("CORTE_I_FILTRADA_A: "));
+  Serial.println(corrienteMotorAbsA, 3);
+  Serial.print(F("CORTE_PWM: "));
+  Serial.println(pwmActual);
+  Serial.print(F("CORTE_I_REFERENCIA_A: "));
+  Serial.println(referenciaCorrienteA, 3);
+  Serial.print(F("CORTE_ADC_ACTUAL: "));
+  Serial.println(adcPromedio, 1);
+  Serial.print(F("CORTE_ADC_CERO: "));
+  Serial.println(offsetACS, 1);
+  Serial.print(F("CORTE_PULSOS: "));
+  Serial.println(leerEncoder());
 }
 
-void vigilarSeguridad() {
-  if (estado == FALLO) return;
-  // El sensor no detecta necesariamente los picos rapidos por PWM.
-  if (LIMITE_CORRIENTE_A > 0.0f &&
-      fabs(corrienteRaw) > LIMITE_CORRIENTE_A) {
-    if (inicioSobreCorriente == 0) inicioSobreCorriente = millis();
-    if (millis() - inicioSobreCorriente >= TIEMPO_SOBRECORRIENTE_MS) {
-      fallar(F("CORRIENTE SOBRE EL LIMITE"));
+bool actualizarCorriente() {
+  unsigned long ahora = millis();
+  if (ahora - ultimaCorriente < DT_CORRIENTE_MS) return false;
+  ultimaCorriente = ahora;
+
+  unsigned long suma = 0;
+  for (byte i = 0; i < MUESTRAS_ADC; ++i)
+    suma += analogRead(PIN_ACS);
+  float adc = (float)suma / MUESTRAS_ADC;
+  corrienteMotorRawA = ((adc - offsetACS) * ADC_REF_V / 1023.0f) /
+                       ACS_V_POR_A;
+  corrienteMotorFiltradaA = ALFA_CORRIENTE * corrienteMotorRawA +
+                            (1.0f - ALFA_CORRIENTE) * corrienteMotorFiltradaA;
+  // Filtrar MAGNITUD, no abs(promedio con signo). Al invertir sentido,
+  // promediar con signo puede cancelar medidas y subestimar corriente.
+  corrienteMotorAbsA = ALFA_CORRIENTE * fabsf(corrienteMotorRawA) +
+                       (1.0f - ALFA_CORRIENTE) * corrienteMotorAbsA;
+
+  if (ktEquivalenteNmA > 0.0f) {
+    float iUtil = corrienteMotorAbsA - corrienteSinCargaA;
+    if (iUtil < 0.0f) iUtil = 0.0f;
+    torqueEstimadoNm = ktEquivalenteNmA * iUtil;
+    float iRefUtil = referenciaCorrienteA - corrienteSinCargaA;
+    if (iRefUtil < 0.0f) iRefUtil = 0.0f;
+    torqueReferenciaNm = ktEquivalenteNmA * iRefUtil;
+  } else {
+    torqueEstimadoNm = NAN;
+    torqueReferenciaNm = NAN;
+  }
+
+  // Corte POR CORRIENTE PROMEDIADA. No sustituye fusible/fuente limitada.
+  // Durante el arranque, calibracion y PID se vigila por igual.
+  if (estado != FALLO && fabsf(corrienteMotorRawA) > I_CORTE_A) {
+    if (conteoSobreCorriente < 255) ++conteoSobreCorriente;
+    if (conteoSobreCorriente >= MUESTRAS_CORTE) {
+      diagnosticarCorte(adc);
+      fallar(F("SOBRECORRIENTE MOTOR"));
     }
   } else {
-    inicioSobreCorriente = 0;
+    conteoSobreCorriente = 0;
+  }
+  // Evitar sostener una corriente alta mucho tiempo en el mismo ensayo.
+  // En busqueda/calibracion tambien cuenta una sobrecarga prolongada.
+  if (estado != FALLO && corrienteMotorAbsA > I_ALTA_SOSTENIDA_A) {
+    if (inicioAltaCorriente == 0) inicioAltaCorriente = ahora;
+    else if (ahora - inicioAltaCorriente >= TIEMPO_ALTA_CORRIENTE_MS) {
+      diagnosticarCorte(adc);
+      fallar(F("CORRIENTE ALTA SOSTENIDA"));
+    }
+  } else inicioAltaCorriente = 0;
+
+  // Por arriba del aviso, en calibracion recortar PWM sin apagar por
+  // 300ms y reiniciar repetidamente: asi no se pierde todo el avance
+  // cuando el eje esta subiendo. No reemplaza los cortes duros previos.
+  if (estado != FALLO && pwmActual > 0 &&
+      (fabsf(corrienteMotorRawA) >= I_PREVENTIVA_RAW_A ||
+       corrienteMotorAbsA >= I_PREVENTIVA_A)) {
+    if (etapaCalibracion()) {
+      int siguiente = max(0, pwmActual - PWM_CAL_REDUCCION_PREVENTIVA);
+      if (siguiente < PWM_MIN_CONTROL) {
+        diagnosticarCorte(adc);
+        fallar(F("CAL: CORRIENTE ALTA A PWM MINIMO"));
+        return true;
+      }
+      techoPwmCal = min(techoPwmCal, siguiente);
+      referenciaCalA = fminf(referenciaCalA, 0.90f);
+      referenciaCorrienteA = referenciaCalA;
+      if (integralCorriente > 0.0f) integralCorriente = 0.0f;
+      aplicarPWM(1, siguiente); // bajar PWM inmediatamente, sin subirlo
+      if (ahora - ultimaReduccionCorriente >= 600UL) {
+        ultimaReduccionCorriente = ahora;
+        Serial.print(F("AVISO CAL I_A: "));
+        Serial.print(corrienteMotorAbsA, 2);
+        Serial.print(F(" PWM_TECHO: "));
+        Serial.println(techoPwmCal);
+      }
+    } else {
+      const int pwmAntes = pwmActual;
+      motorOFF();
+      ultimaReduccionCorriente = ahora;
+      integralCorriente = 0.0f;
+      if (inicioVentanaReducciones == 0 ||
+          ahora - inicioVentanaReducciones > VENTANA_REDUCCIONES_MS) {
+        inicioVentanaReducciones = ahora;
+        reduccionesEnVentana = 0;
+      }
+      if (reduccionesEnVentana < 255) ++reduccionesEnVentana;
+      Serial.print(F("AVISO CORRIENTE: I_A="));
+      Serial.print(corrienteMotorAbsA, 3);
+      Serial.print(F(" PWM_ANTERIOR="));
+      Serial.println(pwmAntes);
+      if (reduccionesEnVentana >= MAX_REDUCCIONES_CORRIENTE) {
+        diagnosticarCorte(adc);
+        fallar(F("CORRIENTE ALTA REPETIDA; REVISAR MOTOR/SENSOR"));
+      }
+    }
+  }
+  return true;
+}
+
+void enviarTeleplot() {
+  if (millis() - ultimoTeleplot < DT_TELEPLOT_MS) return;
+  ultimoTeleplot = millis();
+  // Primera grafica: magnitud de corriente [A].
+  Serial.print(F(">Corriente_A:"));
+  Serial.println(corrienteMotorAbsA, 3);
+
+  // Segunda grafica SIEMPRE VISIBLE: indicador de torque relativo.
+  // 100% = 1 A de corriente util de referencia (solo comparacion).
+  // Puede superar 100% durante un pico; no es torque real en N*m.
+  const float corrienteUtil = fmaxf(0.0f,
+                                   corrienteMotorAbsA - corrienteSinCargaA);
+  const float torqueRelativoPct =
+      100.0f * corrienteUtil / I_BASE_TORQUE_RELATIVO_A;
+  Serial.print(F(">Torque_relativo_pct:"));
+  Serial.println(torqueRelativoPct, 1);
+
+  // Tercera grafica: solo si se dispone de Kt equivalente calibrada.
+  // No fingir unidades N*m si se desconoce la constante.
+  if (ktEquivalenteNmA > 0.0f && isfinite(torqueEstimadoNm)) {
+    Serial.print(F(">Torque_estimado_Nm:"));
+    Serial.println(torqueEstimadoNm, 5);
   }
 }
 
-// =======================================================
-// SECUENCIA INICIAL: IR -> pausa -> IR -> aprender vuelta.
-// =======================================================
+// ------------------------------------------------------------------------
+// PID DE POSICION EXTERIOR (40ms) Y PI DE CORRIENTE INTERIOR (10ms).
+// La referencia del PID exterior esta en amperios (torque proporcional).
+// Kt calibrada convierte referencia y medida a unidades N*m; el PI
+// funciona en A aunque Kt aun no sea conocida.
+// ------------------------------------------------------------------------
+void prepararPID() {
+  encoderPosAnterior = leerEncoder();
+  velocidadFiltrada = 0.0f;
+  integralPos = 0.0f;
+  integralCorriente = 0.0f;
+  referenciaCorrienteA = 0.0f;
+  sentidoSolicitado = 0;
+  ultimoPosicion = millis();
+  ultimaCorriente = millis();
+  inicioEstado = millis();
+  ultimoMovimiento = millis();
+  motorOFF();
+  estado = ACERCAR_90;
+  Serial.println(F("PID POSICION + PI CORRIENTE ACTIVOS"));
+  Serial.println(F("ACERCAMIENTO LENTO A 90 GRADOS"));
+}
+
+void controlarPosicion() {
+  unsigned long ahora = millis();
+  unsigned long transcurrido = ahora - ultimoPosicion;
+  if (transcurrido < DT_POSICION_MS) return;
+  ultimoPosicion = ahora;
+  float dt = (float)transcurrido / 1000.0f;
+  if (dt > 0.30f) dt = 0.30f;
+
+  long p = leerEncoder();
+  long delta = p - encoderPosAnterior;
+  encoderPosAnterior = p;
+  anguloActual = (float)(p - segundoCero) * signoAvance *
+                 360.0f / (float)pulsosPorVuelta;
+
+  if (anguloActual < ANGULO_MIN_SEGURIDAD ||
+      anguloActual > ANGULO_MAX_SEGURIDAD) {
+    fallar(F("ANGULO FUERA DE RANGO"));
+    return;
+  }
+
+  float velocidad = (float)delta * signoAvance *
+                    360.0f / ((float)pulsosPorVuelta * dt);
+  velocidadFiltrada = ALFA_VELOCIDAD * velocidad +
+                      (1.0f - ALFA_VELOCIDAD) * velocidadFiltrada;
+  float error = ANGULO_OBJETIVO - anguloActual;
+  float magnitud = fabsf(error);
+  bool sostener = (estado == SOSTENER_90);
+
+  if (!sostener && magnitud <= TOLERANCIA_LLEGADA &&
+      fabsf(velocidadFiltrada) <= VELOCIDAD_ESTABLE) {
+    estado = SOSTENER_90;
+    sostener = true;
+    integralPos = 0.0f;
+    integralCorriente = 0.0f;
+    referenciaCorrienteA = 0.0f;
+    sentidoSolicitado = 0;
+    motorOFF();
+    Serial.println(F("90 GRADOS: CONTROL DE TORQUE ACTIVADO"));
+    return;
+  }
+
+  if (!sostener && ahora - inicioEstado > TIMEOUT_LLEGADA_MS) {
+    fallar(F("NO SE ALCANZARON 90 GRADOS"));
+    return;
+  }
+
+  // La integral acumula el torque requerido para cargas persistentes.
+  // Anti-windup: no seguir integrando si saturamos en la misma direccion.
+  const float kp = sostener ? KP_POS_SOSTENER : KP_POS_ACERCAR;
+  const float ki = sostener ? KI_POS_SOSTENER : KI_POS_ACERCAR;
+  const float kd = sostener ? KD_POS_SOSTENER : KD_POS_ACERCAR;
+  const float maxI = sostener ? I_MAX_SOSTENER_A : I_MAX_ACERCAR_A;
+
+  float integralTentativa = integralPos;
+  if (magnitud < 15.0f) {
+    integralTentativa += error * dt;
+    integralTentativa = constrain(integralTentativa,
+                                 -LIMITE_INTEGRAL_POS,
+                                  LIMITE_INTEGRAL_POS);
+  } else {
+    // Si hay error grande no se almacena integral excesiva.
+    integralTentativa *= 0.98f;
+  }
+
+  float esfuerzoTentativo = kp * error + ki * integralTentativa -
+                            kd * velocidadFiltrada;
+  if (!(fabsf(esfuerzoTentativo) >= maxI &&
+        esfuerzoTentativo * error > 0.0f)) {
+    integralPos = integralTentativa;
+  }
+
+  float esfuerzo = kp * error + ki * integralPos -
+                   kd * velocidadFiltrada;
+
+  // Zona tranquila para evitar vibraciones. Si la integral contiene
+  // esfuerzo de sujecion NO se descarta automaticamente.
+  if (sostener && magnitud < TOLERANCIA_REPOSO &&
+      fabsf(velocidadFiltrada) < VELOCIDAD_ESTABLE &&
+      fabsf(ki * integralPos) < 0.045f) {
+    referenciaCorrienteA = 0.0f;
+    sentidoSolicitado = 0;
+    integralPos *= 0.995f;
+    return;
+  }
+
+  // Si se acerca al objetivo con inercia, dejar de impulsar.
+  if (magnitud < (sostener ? 4.0f : 12.0f) &&
+      error * velocidadFiltrada > 0.0f &&
+      fabsf(velocidadFiltrada) > (sostener ? 16.0f : 12.0f)) {
+    referenciaCorrienteA = 0.0f;
+    sentidoSolicitado = 0;
+    return;
+  }
+
+  if (fabsf(esfuerzo) <= I_MIN_ACTIVACION_A) {
+    referenciaCorrienteA = 0.0f;
+    sentidoSolicitado = 0;
+    return;
+  }
+
+  // La calibracion mostro que el motor necesita ~1 A para moverse.
+  // A distancia se solicita al menos la corriente de movimiento observada,
+  // pero se reduce al aproximarse a 90 para evitar oscilaciones.
+  // Son valores experimentales: se deben afinar segun el eje/carga real.
+  float corrienteMaxima = maxI;
+  float corrienteMinMovimiento = 0.0f;
+  if (!sostener) {
+    if (magnitud < 3.0f) {
+      corrienteMaxima = fminf(corrienteMaxima, 0.65f);
+      corrienteMinMovimiento = 0.30f;
+    } else if (magnitud < 12.0f) {
+      corrienteMaxima = fminf(corrienteMaxima, 0.90f);
+      corrienteMinMovimiento = 0.65f;
+    } else {
+      corrienteMinMovimiento = 0.90f;
+    }
+  } else if (magnitud >= 3.0f) {
+    // Solo reforzar la sujecion cuando hay perturbacion significativa.
+    corrienteMinMovimiento = 0.70f;
+  }
+
+  float iSolicitada = fabsf(esfuerzo);
+  if (iSolicitada > I_MIN_ACTIVACION_A)
+    iSolicitada = fmaxf(iSolicitada, corrienteMinMovimiento);
+  referenciaCorrienteA = constrain(iSolicitada, 0.0f, corrienteMaxima);
+  sentidoSolicitado = esfuerzo > 0.0f ? 1 : -1;
+}
+
+void controlarCorriente() {
+  // Se llama solo despues de actualizar la lectura del ACS712.
+  const bool calibrando = etapaCalibracion();
+  if (!calibrando && estado != ACERCAR_90 && estado != SOSTENER_90)
+    return;
+
+  if (!calibrando && pausaPorCorrienteActiva()) {
+    motorOFF();
+    return;
+  }
+  if (sentidoSolicitado == 0 ||
+      referenciaCorrienteA < I_MIN_ACTIVACION_A) {
+    motorOFF();
+    integralCorriente = 0.0f;
+    return;
+  }
+
+  // Error de torque proporcional a error de corriente.
+  // Si Kt esta calibrada: e_tau = Kt*(I_ref-I_med).
+  // Se regula en A para no inventar la constante fisica.
+  float errorI = referenciaCorrienteA - corrienteMotorAbsA;
+  float ff = PWM_FF_BASE + PWM_FF_POR_AMP * referenciaCorrienteA;
+  float provisional = ff + KP_CORRIENTE * errorI + integralCorriente;
+  const int pwmMax = calibrando ? min(PWM_CAL_MAX, techoPwmCal) :
+                     (estado == SOSTENER_90) ? PWM_MAX_SOSTENER :
+                                                 PWM_MAX_ACERCAR;
+  if (pwmMax < PWM_MIN_CONTROL) {
+    motorOFF(); // proteccion prioritaria sobre velocidad
+    return;
+  }
+
+  // Anti-windup del PI de corriente.
+  if (!((provisional >= pwmMax && errorI > 0.0f) ||
+        (provisional <= PWM_MIN_CONTROL && errorI < 0.0f))) {
+    integralCorriente += KI_CORRIENTE * errorI *
+                         (DT_CORRIENTE_MS / 1000.0f);
+    integralCorriente = constrain(integralCorriente,
+                                -LIMITE_INTEGRAL_PWM,
+                                 LIMITE_INTEGRAL_PWM);
+  }
+
+  float mando = ff + KP_CORRIENTE * errorI + integralCorriente;
+  // Si ya hay demasiada corriente, la salida SI puede llegar a 0.
+  // No forzar PWM minimo cuando I_medida supera I_referencia.
+  if (mando < PWM_MIN_CONTROL) {
+    if (calibrando && corrienteMotorAbsA < I_PREVENTIVA_A * 0.90f &&
+        pwmMax >= PWM_CAL_MIN_CONTINUO) {
+      // Mantener un PWM pequeno y continuo en vez de dar arrancadas.
+      aplicarPWM(1, PWM_CAL_MIN_CONTINUO);
+    } else {
+      motorOFF();
+    }
+    return;
+  }
+  int pwm = constrain((int)roundf(mando), PWM_MIN_CONTROL, pwmMax);
+  aplicarPWM(sentidoSolicitado, pwm);
+}
+
+// ------------------------------------------------------------------------
+// SECUENCIA ORIGINAL INFRARROJO / VUELTA / POSICION.
+// ------------------------------------------------------------------------
 void buscarCero() {
   unsigned long ahora = millis();
   if (nuevaMarcaIR()) {
@@ -385,22 +780,26 @@ void buscarCero() {
     fallar(F("PRIMER IR NO ENCONTRADO"));
     return;
   }
-  if (ahora - ultimoMovimiento > TIMEOUT_ENCODER_MS) {
-    fallar(F("ENCODER SIN PULSOS BUSCANDO IR"));
+  if (ahora - ultimoMovimiento > TIMEOUT_ENCODER_MS &&
+      ahora - inicioEstado > TIMEOUT_ENCODER_MS &&
+      (pwmActual > 0 || referenciaCalA >= CORRIENTE_CAL_MAX_A - 0.05f ||
+       techoPwmCal < PWM_MIN_CONTROL)) {
+    fallar(F("SIN AVANCE EN BUSQUEDA; REVISAR CARGA/LIMITE"));
     return;
   }
-  moverMotor(1, PWM_BUSQUEDA);
+  moverCalibracionLenta();
 }
 
 void esperarPrimerIR() {
-  detenerTotal();
+  motorOFF();
   nuevaMarcaIR();
   if (millis() - inicioEstado < PAUSA_CERO_MS) return;
   estado = MEDIR_VUELTA;
   inicioEstado = millis();
   ultimoMovimiento = inicioEstado;
   Serial.println(F("CONTANDO PULSOS HASTA SEGUNDO IR"));
-  moverMotor(1, PWM_VUELTA);
+  iniciarVelocidadCal();
+  moverCalibracionLenta();
 }
 
 void medirVuelta() {
@@ -408,7 +807,8 @@ void medirVuelta() {
   long p = leerEncoder();
   long avance = p - primerCero;
   long pulsos = labs(avance);
-  if (signoAvance == 0 && pulsos >= 4) signoAvance = avance > 0 ? 1 : -1;
+  if (signoAvance == 0 && pulsos >= 4)
+    signoAvance = avance > 0 ? 1 : -1;
 
   if (nuevaMarcaIR() && pulsos >= MIN_PULSOS_VUELTA) {
     detenerTotal();
@@ -429,163 +829,109 @@ void medirVuelta() {
     fallar(F("SEGUNDO IR NO ENCONTRADO"));
     return;
   }
-  if (ahora - ultimoMovimiento > TIMEOUT_ENCODER_MS) {
-    fallar(F("ENCODER SIN PULSOS EN VUELTA"));
+  if (ahora - ultimoMovimiento > TIMEOUT_ENCODER_MS &&
+      ahora - inicioEstado > TIMEOUT_ENCODER_MS &&
+      (pwmActual > 0 || referenciaCalA >= CORRIENTE_CAL_MAX_A - 0.05f ||
+       techoPwmCal < PWM_MIN_CONTROL)) {
+    fallar(F("SIN AVANCE EN VUELTA; REVISAR CARGA/LIMITE"));
     return;
   }
-  moverMotor(1, PWM_VUELTA);
+  moverCalibracionLenta();
 }
 
-void preparar90() {
-  detenerTotal();
+void esperarSegundoIR() {
+  motorOFF();
   nuevaMarcaIR();
   if (millis() - inicioEstado < PAUSA_SEGUNDO_IR_MS) return;
-  encoderPIDAnterior = leerEncoder();
-  velocidadFiltrada = 0.0f;
-  integralPID = 0.0f;
-  corrigiendo = true;
-  inicioPulsos = millis();
-  ultimoPID = millis();
-  ultimoMovimiento = ultimoPID;
-  inicioEstado = ultimoPID;
-  estado = ACERCAR_90;
-  Serial.println(F("ACERCAMIENTO LENTO A 90 GRADOS"));
+  prepararPID();
 }
 
-// =======================================================
-// PID CON DOS MODOS:
-// ACERCAR: PWM bajo, amortiguacion y pulsos cortos.
-// SOSTENER: mayor PWM disponible y respuesta mas firme.
-// =======================================================
-void controlarPID() {
-  unsigned long ahora = millis();
-  unsigned long dtMs = ahora - ultimoPID;
-  if (dtMs < DT_PID_MS) return;
-  ultimoPID = ahora;
-  float dt = dtMs / 1000.0f;
+// Comandos: S (stop), K valor (Kt N*m/A), I0 valor (corriente sin
+// carga), T (diagnostico textual); no agregan series a Teleplot.
+char bufferSerial[28];
+byte longitudSerial = 0;
+unsigned long ultimoCaracterSerial = 0;
 
-  long p = leerEncoder();
-  long delta = p - encoderPIDAnterior;
-  encoderPIDAnterior = p;
-  anguloActual = (p - segundoCero) * signoAvance *
-                 360.0f / pulsosPorVuelta;
-  if (anguloActual < ANGULO_MIN_SEGURIDAD ||
-      anguloActual > ANGULO_MAX_SEGURIDAD) {
-    fallar(F("ANGULO FUERA DE RANGO"));
+void procesarComando(char *linea) {
+  while (*linea == ' ' || *linea == '\t') ++linea;
+  size_t n = strlen(linea);
+  while (n && (linea[n-1] == ' ' || linea[n-1] == '\t'))
+    linea[--n] = '\0';
+
+  if ((linea[0] == 'S' || linea[0] == 's') && linea[1] == '\0') {
+    fallar(F("PARADA POR USUARIO"));
     return;
   }
-
-  float vel = delta * signoAvance * 360.0f / (pulsosPorVuelta * dt);
-  velocidadFiltrada = ALFA_VELOCIDAD * vel +
-                      (1.0f - ALFA_VELOCIDAD) * velocidadFiltrada;
-  float error = OBJETIVO_GRADOS - anguloActual;
-  float magnitud = fabs(error);
-  bool sostener = (estado == SOSTENER_90);
-
-  // Primer alcance: pasar a modo firme, sin dejar de supervisar.
-  if (!sostener && magnitud <= TOLERANCIA_LLEGADA &&
-      fabs(velocidadFiltrada) <= VELOCIDAD_ESTABLE) {
-    estado = SOSTENER_90;
-    corrigiendo = false;
-    integralPID = 0.0f;
-    frenarMotor();
-    Serial.println(F("90 GRADOS: RETENCION PID ACTIVADA"));
-    return;
-  }
-
-  if (!sostener && ahora - inicioEstado > TIMEOUT_LLEGADA_MS) {
-    fallar(F("NO SE ALCANZARON 90 GRADOS"));
-    return;
-  }
-
-  if (sostener) {
-    if (!corrigiendo) {
-      // Freno electrico y vigilancia, sin vibrar con cada pulso.
-      frenarMotor();
-      integralPID *= 0.98f;
-      if (magnitud < TOLERANCIA_REACCIONAR) return;
-      corrigiendo = true;
-    }
-    if (magnitud <= TOLERANCIA_REPOSO &&
-        fabs(velocidadFiltrada) <= VELOCIDAD_ESTABLE) {
-      corrigiendo = false;
-      integralPID *= 0.7f;
-      frenarMotor();
-      return;
-    }
-  } else if (magnitud <= TOLERANCIA_LLEGADA ||
-             (magnitud < 12.0f && error * velocidadFiltrada > 0 &&
-              fabs(velocidadFiltrada) > 12.0f)) {
-    frenarMotor();
-    integralPID *= 0.95f;
-    return;
-  }
-
-  // Freno anticipado si el motor ya viene rapido hacia 90.
-  if (magnitud < (sostener ? 5.0f : 12.0f) &&
-      error * velocidadFiltrada > 0.0f &&
-      fabs(velocidadFiltrada) > (sostener ? 16.0f : 12.0f)) {
-    frenarMotor();
-    return;
-  }
-
-  float kp = sostener ? KP_SOSTENER : KP_ACERCAR;
-  float ki = sostener ? KI_SOSTENER : KI_ACERCAR;
-  float kd = sostener ? KD_SOSTENER : KD_ACERCAR;
-  int pwmMin = sostener ? PWM_MIN_SOSTENER : PWM_MIN_ACERCAR;
-  int pwmMax = sostener ? PWM_MAX_SOSTENER : PWM_MAX_ACERCAR;
-  float apoyo = sostener ? PWM_APOYO_SOSTENER : 0.0f;
-
-  float integralNueva = integralPID;
-  if (magnitud > TOLERANCIA_REPOSO && magnitud < 20.0f)
-    integralNueva += error * dt;
-  integralNueva = constrain(integralNueva, -INTEGRAL_MAX, INTEGRAL_MAX);
-
-  float pidTentativo = kp * error + ki * integralNueva -
-                       kd * velocidadFiltrada;
-  float esfuerzoTentativo = fabs(pidTentativo) + apoyo;
-  if (!(esfuerzoTentativo >= pwmMax && pidTentativo * error > 0.0f))
-    integralPID = integralNueva;
-
-  float salida = kp * error + ki * integralPID -
-                 kd * velocidadFiltrada;
-  if (salida * error <= 0.0f) {
-    frenarMotor();
-    return;
-  }
-
-  int pwm = constrain((int)roundf(fabs(salida) + apoyo), pwmMin, pwmMax);
-
-  if (!sostener) {
-    if (magnitud < 10.0f && pwm > PWM_CERCA_ACERCAR)
-      pwm = PWM_CERCA_ACERCAR;
-    else if (magnitud < 35.0f && pwm > PWM_MEDIO_ACERCAR)
-      pwm = PWM_MEDIO_ACERCAR;
-    // Pulsos cortos para contar mejor cerca del objetivo.
-    if (magnitud < 10.0f) {
-      if ((ahora - inicioPulsos) % PULSO_CICLO_MS >= PULSO_ON_MS) {
-        frenarMotor();
-        return;
-      }
+  if ((linea[0] == 'T' || linea[0] == 't') && linea[1] == '\0') {
+    Serial.print(F("CORRIENTE_MOTOR_A: "));
+    Serial.println(corrienteMotorAbsA, 3);
+    Serial.print(F("REFERENCIA_CORRIENTE_A: "));
+    Serial.println(referenciaCorrienteA, 3);
+    if (ktEquivalenteNmA > 0.0f) {
+      Serial.print(F("TORQUE_REF_EST_Nm: "));
+      Serial.println(torqueReferenciaNm, 5);
+      Serial.print(F("TORQUE_MED_EST_Nm: "));
+      Serial.println(torqueEstimadoNm, 5);
     } else {
-      inicioPulsos = ahora;
+      Serial.println(F("TORQUE N*m: SIN Kt CALIBRADA"));
     }
-  }
-
-  // La comprobacion de encoder solo aplica cuando realmente
-  // se esta accionando y lejos del objetivo (no durante reposo).
-  if (magnitud > 10.0f && pwmActual > 0 &&
-      ahora - ultimoMovimiento > TIMEOUT_ENCODER_MS) {
-    fallar(F("SIN PULSOS BAJO ACCIONAMIENTO"));
     return;
   }
 
-  moverMotor(error > 0.0f ? 1 : -1, pwm);
+  bool esK = (linea[0] == 'K' || linea[0] == 'k') &&
+             (linea[1] == ' ' || linea[1] == '=');
+  bool esI0 = (linea[0] == 'I' || linea[0] == 'i') &&
+              linea[1] == '0' &&
+              (linea[2] == ' ' || linea[2] == '=');
+  if (!esK && !esI0) return;
+
+  char *texto = linea + (esK ? 2 : 3);
+  while (*texto == ' ' || *texto == '=') ++texto;
+  char *fin = texto;
+  double valor = strtod(texto, &fin);
+  while (*fin == ' ') ++fin;
+  if (fin == texto || *fin != '\0' || !isfinite(valor) ||
+      valor < 0.0 || valor > (esK ? 1000.0 : 5.0)) {
+    Serial.println(F("PARAMETRO INVALIDO"));
+    return;
+  }
+  if (esK) {
+    ktEquivalenteNmA = (float)valor;
+    Serial.print(F("Kt_equivalente_Nm_A: "));
+    Serial.println(ktEquivalenteNmA, 6);
+  } else {
+    corrienteSinCargaA = (float)valor;
+    Serial.print(F("Corriente_sin_carga_A: "));
+    Serial.println(corrienteSinCargaA, 3);
+  }
+}
+
+void recibirSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (longitudSerial) {
+        bufferSerial[longitudSerial] = '\0';
+        procesarComando(bufferSerial);
+        longitudSerial = 0;
+      }
+    } else if (longitudSerial < sizeof(bufferSerial) - 1) {
+      bufferSerial[longitudSerial++] = c;
+      ultimoCaracterSerial = millis();
+    } else longitudSerial = 0;
+  }
+  if (longitudSerial && millis() - ultimoCaracterSerial > 180UL) {
+    bufferSerial[longitudSerial] = '\0';
+    procesarComando(bufferSerial);
+    longitudSerial = 0;
+  }
 }
 
 void setup() {
+  digitalWrite(PIN_ENB, LOW);
   digitalWrite(PIN_IN3, LOW);
   digitalWrite(PIN_IN4, LOW);
+  pinMode(PIN_ENB, OUTPUT);
   pinMode(PIN_IN3, OUTPUT);
   pinMode(PIN_IN4, OUTPUT);
   detenerTotal();
@@ -598,38 +944,73 @@ void setup() {
   Serial.begin(115200);
 
   calibrarACS712();
+  // Con corriente cero el ACS712-05B debe quedar cerca de Vcc/2.
+  if (offsetACS < 350.0f || offsetACS > 700.0f) {
+    fallar(F("OFFSET ACS712 FUERA DE RANGO"));
+    return;
+  }
+
   encoderInicio = leerEncoder();
   encoderVigilancia = encoderInicio;
   bool lectura = (digitalRead(PIN_IR) == IR_ACTIVO);
-  irAnteriorRaw = lectura;
+  irRawAnterior = lectura;
   irEstable = lectura;
   cambioIR = millis();
-
   inicioEstado = millis();
   ultimoMovimiento = inicioEstado;
   ultimaCorriente = inicioEstado;
+  ultimoPosicion = inicioEstado;
   ultimoTeleplot = inicioEstado;
-  estado = BUSCAR_CERO;
-  Serial.println(F("BUSCANDO PRIMER INFRARROJO"));
-  if (ktEquivalenteNmA <= 0.0f) {
-    Serial.println(F("Kt SIN CALIBRAR. Use K valor para configurarlo."));
-  }
+  iniciarVelocidadCal();
+  Serial.print(F("ACS_ADC_CERO: "));
+  Serial.println(offsetACS, 1);
+  Serial.print(F("CORTE_PROVISIONAL_A: "));
+  Serial.println(I_CORTE_A, 2);
+  Serial.println(F("ATENCION: PERFIL 1A SOLO PARA ENSAYOS SUPERVISADOS"));
+  Serial.println(F("CAL: VELOCIDAD -> I_REF -> PI CORRIENTE -> PWM"));
+  Serial.println(F("CAL: MAX I_SOLICITADA 1A, CORTE 1.30A PROVISIONALES"));
+  Serial.println(F("BUSCANDO PRIMER INFRARROJO A VELOCIDAD REDUCIDA"));
+  Serial.print(F("VELOCIDAD_CAL_PPS_OBJ: "));
+  Serial.println(VELOCIDAD_CAL_PPS, 1);
+  Serial.println(F("CONTROL CORRIENTE/TORQUE DISPONIBLE EN PID"));
+  if (ktEquivalenteNmA <= 0.0f)
+    Serial.println(F("Kt SIN CALIBRAR: TORQUE NO SE GRAFICA. CONFIGURAR K valor"));
 }
 
 void loop() {
-  revisarParadaSerial();
-  actualizarCorriente();
+  recibirSerial();
+  bool nuevaCorriente = actualizarCorriente();
   vigilarEncoder();
-  vigilarSeguridad();
 
-  switch (estado) {
-    case BUSCAR_CERO: buscarCero(); break;
-    case PAUSA_PRIMER_IR: esperarPrimerIR(); break;
-    case MEDIR_VUELTA: medirVuelta(); break;
-    case PAUSA_SEGUNDO_IR: preparar90(); break;
-    case ACERCAR_90:
-    case SOSTENER_90: controlarPID(); break;
-    case FALLO: detenerTotal(); break;
+  if (estado != FALLO) {
+    switch (estado) {
+      case BUSCAR_CERO:
+        buscarCero();
+        if (estado == BUSCAR_CERO && nuevaCorriente) controlarCorriente();
+        break;
+      case PAUSA_PRIMER_IR: esperarPrimerIR(); break;
+      case MEDIR_VUELTA:
+        medirVuelta();
+        if (estado == MEDIR_VUELTA && nuevaCorriente) controlarCorriente();
+        break;
+      case PAUSA_SEGUNDO_IR: esperarSegundoIR(); break;
+      case ACERCAR_90:
+      case SOSTENER_90:
+        controlarPosicion();
+        // Un unico paso del PI por lectura nueva (cada ~10ms).
+        if (nuevaCorriente) controlarCorriente();
+        if (estado == ACERCAR_90 &&
+            fabsf(ANGULO_OBJETIVO - anguloActual) > 10.0f &&
+            pwmActual > 0 &&
+            millis() - ultimoMovimiento > TIMEOUT_ENCODER_MS &&
+            millis() - inicioAccionamiento > TIMEOUT_ENCODER_MS) {
+          fallar(F("ENCODER SIN PULSOS EN APROXIMACION"));
+        }
+        break;
+      case FALLO: break;
+    }
+  } else {
+    motorOFF();
   }
   enviarTeleplot();
 }
